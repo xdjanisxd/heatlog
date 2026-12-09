@@ -1,0 +1,32 @@
+[Unit]
+Description=Heatlog system resource history collector
+After=local-fs.target
+
+[Service]
+Type=simple
+User=heatlog
+Group=heatlog-readers
+UMask=0027
+ExecStart=/usr/local/bin/heatlog collect
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# The collector needs broad read access to procfs on some systems. It receives
+# no capabilities; hidepid mounts and LSM policy may therefore limit visibility.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/heatlog
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

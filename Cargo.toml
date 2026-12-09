@@ -1,0 +1,10 @@
+[package]
+name = "heatlog"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight Linux resource history"
+
+[dependencies]
+chrono = "0.4"
+libc = "0.2"
+rusqlite = "0.37"
