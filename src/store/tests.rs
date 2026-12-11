@@ -1,6 +1,8 @@
 use super::{Writer, partitions, utc_day};
 use crate::model::{Interface, Process, Reading, Sample};
-use crate::query::{detail, history, peaks};
+use crate::query::{
+    ReportOptions, SortField, SortOrder, detail, detail_with_options, history, peaks,
+};
 use chrono::{NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, TransactionBehavior};
 use std::fs;
@@ -265,6 +267,47 @@ fn query_groups_hardlink_aliases_but_keeps_same_path_different_inode_separate() 
         2,
         "different inodes with the same path remain separate rows"
     );
+}
+
+#[test]
+fn detail_sorts_applications_and_processes_by_name_cpu_and_ram() {
+    let d = Scratch::new();
+    let start = 1_700_000_000 * S;
+    let end = start + S;
+    let mut w = Writer::new(d.path(), start).unwrap();
+    put(
+        &mut w,
+        sample(
+            start,
+            end,
+            vec![
+                proc(1, Some(0), 100, "zulu", Some("/extra/Alpha"), Some((1, 1))),
+                proc(2, Some(9), 200, "alpha", Some("/bin/Zulu"), Some((1, 2))),
+                proc(3, None, 300, "beta", None, None),
+            ],
+        ),
+    );
+
+    for (by_process, field, ascending, expected) in [
+        (false, SortField::Cpu, false, [1, 0, 2]),
+        (false, SortField::Cpu, true, [0, 1, 2]),
+        (false, SortField::Ram, false, [2, 1, 0]),
+        (false, SortField::Ram, true, [0, 1, 2]),
+        (false, SortField::Name, false, [1, 2, 0]),
+        (false, SortField::Name, true, [0, 2, 1]),
+        (true, SortField::Name, false, [0, 2, 1]),
+        (true, SortField::Name, true, [1, 2, 0]),
+    ] {
+        let options = ReportOptions {
+            by_process,
+            sort: Some(SortOrder { field, ascending }),
+        };
+        let report = detail_with_options(d.path(), end, options).unwrap().text;
+        let positions = ["/extra/Alpha", "/bin/Zulu", "beta [name only]"]
+            .map(|name| report.find(name).unwrap());
+        let [first, second, third] = expected.map(|index| positions[index]);
+        assert!(first < second && second < third, "{report}");
+    }
 }
 
 #[test]

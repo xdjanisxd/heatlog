@@ -40,6 +40,12 @@ Toplayıcı ilk okumada sayaç tabanını kurar. Yeniden başlatma, askı, atlan
 
 İlk ekranda CPU/RAM geçmişi, seçili aralığın uygulamaları ve arayüz hızları görünür. Sol/sağ oklarla aralık, Page Up/Page Down ile sayfa değiştirin. Yukarı/aşağı oklar ayrıntıları kaydırır. `p` uygulama ve süreç görünümleri arasında geçiş yapar, End son kayıtları yükler, `q` çıkar.
 
+Uygulama ve süreç listeleri başlangıçta CPU kullanımına göre azalan sıradadır. `s` CPU, RAM ve ad arasında geçiş yapar. CPU ve RAM için ilk yön çoktan aza, ad için A'dan Z'ye doğrudur. `r` yönü tersine çevirir. Başlıktaki `Sort` alanı seçili ölçütü ve yönü gösterir.
+
+- `g` ile bir saate gidin. `14:30` seçili kaydın yerel gününü kullanır. Başka bir gün için `2026-12-09 14:30`, açık bir saat dilimi için RFC 3339 biçimi kullanılabilir. Girilen saati kapsayan aralık yoksa en yakın kayıt açılır.
+- `/` ile seçili aralıkta uygulama adı arayın. Boş bir arama tüm uygulamaları listeler. `Enter` ile sonuçları açın, yukarı/aşağı oklarla seçin ve `Enter` ile sabitleyin. Sabitlenen uygulamanın CPU ve RAM geçmişi zaman çizelgesinde görünür. Grafiğin altında seçili kaydın değeri ve grafiğin ölçeği yer alır. `u` sabitlemeyi kaldırır.
+- `-` ile örnek görünümünden 10 dakika, 1 saat ve 24 saatlik görünümlere geçin. `+` ile yakınlaşın. Geniş görünümlerde her sütun zaman dilimindeki en yüksek ölçümleri gösterir. Sol/sağ okla bir sütuna geçtiğinizde ayrıntıda o sütunun en yüksek CPU kaydı seçilir.
+
 ## Saklama ve doğrulama
 
 Her aralık bitiş zamanının UTC gününe ait SQLite dosyasına tek işlemde yazılır. Toplayıcı açılışta ve gün değişiminde bugün ile önceki altı UTC gününü korur. Her günün verisi kendi başına okunabilir. Süreç kimlikleri ve değişmeyen ölçümler tekrar kullanılır. Dolu disk nedeniyle tamamlanamayan işlem geri alınır ve toplayıcı sonraki aralıkta yazmayı yeniden dener.

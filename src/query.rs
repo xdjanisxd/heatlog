@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::Path;
 
+pub mod apps;
+pub mod timeline;
+
 pub struct Point {
     pub start_us: i64,
     pub end_us: i64,
@@ -15,6 +18,25 @@ pub struct Point {
 
 pub struct Detail {
     pub text: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum SortField {
+    Cpu,
+    Ram,
+    Name,
+}
+
+#[derive(Clone, Copy)]
+pub struct SortOrder {
+    pub field: SortField,
+    pub ascending: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReportOptions {
+    pub by_process: bool,
+    pub sort: Option<SortOrder>,
 }
 
 fn local(us: i64) -> String {
@@ -111,6 +133,7 @@ fn rate(bytes: Option<i64>, elapsed: i64) -> String {
 #[derive(Default)]
 struct Usage {
     display: String,
+    sort_name: String,
     ticks: i64,
     rss: i64,
     unknown: usize,
@@ -123,7 +146,7 @@ fn process_report(
     epoch: i64,
     total: i64,
     busy: i64,
-    by_process: bool,
+    options: ReportOptions,
     text: &mut String,
 ) -> Result<()> {
     // One indexed lookup per process identity in this UTC day restores its most
@@ -147,7 +170,18 @@ fn process_report(
         } else {
             label(&exe)
         };
-        let (key, display) = if by_process {
+        let sort_name = match options.sort {
+            Some(SortOrder {
+                field: SortField::Name,
+                ..
+            }) if options.by_process || fallback => name.to_lowercase(),
+            Some(SortOrder {
+                field: SortField::Name,
+                ..
+            }) => exe.rsplit('/').next().unwrap_or(&exe).to_lowercase(),
+            _ => String::new(),
+        };
+        let (key, display) = if options.by_process {
             (
                 pid.to_string(),
                 format!("PID {pid}  {}  {app}", label(&name)),
@@ -161,6 +195,7 @@ fn process_report(
         // One stable path labels aliases of the same executable inode.
         if usage.display.is_empty() || display < usage.display {
             usage.display = display;
+            usage.sort_name = sort_name;
         }
         if let Some(ticks) = r.get::<_, Option<i64>>(3)? {
             usage.ticks += ticks;
@@ -172,17 +207,36 @@ fn process_report(
     }
     let accounted: i64 = groups.values().map(|u| u.ticks).sum();
     let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by(|a, b| {
-        b.1.ticks
-            .cmp(&a.1.ticks)
-            .then(b.1.rss.cmp(&a.1.rss))
-            .then(a.1.display.cmp(&b.1.display))
-            .then(a.0.cmp(&b.0))
+    groups.sort_by(|(left_key, left), (right_key, right)| {
+        let default_order = || {
+            right
+                .ticks
+                .cmp(&left.ticks)
+                .then(right.rss.cmp(&left.rss))
+                .then(left.display.cmp(&right.display))
+                .then(left_key.cmp(right_key))
+        };
+        let Some(sort) = options.sort else {
+            return default_order();
+        };
+        let (first, second) = if sort.ascending {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let primary = match sort.field {
+            SortField::Cpu => (left.known == 0)
+                .cmp(&(right.known == 0))
+                .then(first.ticks.cmp(&second.ticks)),
+            SortField::Ram => first.rss.cmp(&second.rss),
+            SortField::Name => first.sort_name.cmp(&second.sort_name),
+        };
+        primary.then_with(default_order)
     });
     writeln!(
         text,
         "{}  (CPU in machine-wide percentage points, RSS at interval end)",
-        if by_process {
+        if options.by_process {
             "Processes"
         } else {
             "Applications"
@@ -226,6 +280,17 @@ struct Frame {
 }
 
 pub fn detail(dir: &Path, at_us: i64, by_process: bool) -> Result<Detail> {
+    detail_with_options(
+        dir,
+        at_us,
+        ReportOptions {
+            by_process,
+            sort: None,
+        },
+    )
+}
+
+pub fn detail_with_options(dir: &Path, at_us: i64, options: ReportOptions) -> Result<Detail> {
     let day = utc_day(at_us)?;
     // A record belongs to its end day. Later partitions can contain an
     // interval or a restart gap spanning the requested instant.
@@ -288,7 +353,7 @@ pub fn detail(dir: &Path, at_us: i64, by_process: bool) -> Result<Detail> {
                 rate(r.get(2)?, elapsed)
             )?;
         }
-        process_report(&db, f.id, epoch, total, busy, by_process, &mut text)?;
+        process_report(&db, f.id, epoch, total, busy, options, &mut text)?;
         return Ok(Detail { text });
     }
     Ok(Detail {
