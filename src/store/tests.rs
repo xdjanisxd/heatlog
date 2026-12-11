@@ -1,5 +1,5 @@
 use super::{Writer, partitions, utc_day};
-use crate::model::{Interface, Process, Reading, Sample};
+use crate::model::{Interface, Metrics, Process, Reading, Sample};
 use crate::query::{
     ReportOptions, SortField, SortOrder, detail, detail_with_options, history, peaks,
 };
@@ -43,6 +43,7 @@ fn sample(start: i64, end: i64, procs: Vec<Process>) -> Sample {
         busy_ticks: 70,
         ram_used: 50 * 1024 * 1024,
         ram_total: 200 * 1024 * 1024,
+        metrics: Metrics::default(),
         processes: procs,
         interfaces: vec![],
         partial: false,
@@ -72,6 +73,45 @@ fn put(w: &mut Writer, s: Sample) {
 }
 fn dbpath(dir: &Path, day: &str) -> PathBuf {
     dir.join(format!("{day}.sqlite3"))
+}
+
+#[test]
+fn frame_metrics_round_trip_and_legacy_detail() {
+    let d = Scratch::new();
+    let mut writer = Writer::new(d.path(), 2 * S).unwrap();
+    let mut s = sample(S, 2 * S, vec![]);
+    s.metrics = Metrics {
+        disk_read_bytes: Some(4096),
+        disk_write_bytes: None,
+        memory_some_us: Some(125_000),
+        memory_full_us: Some(25_000),
+    };
+    put(&mut writer, s);
+    let report = detail(d.path(), 2 * S, false).unwrap().text;
+    assert!(
+        report.contains("Disk   Read 4096.0 B/s  Write unknown"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Memory PSI   Some 12.50%  Full 2.50%"),
+        "{report}"
+    );
+    drop(writer);
+
+    let c = Connection::open(dbpath(d.path(), "1970-01-01")).unwrap();
+    c.execute_batch("DROP TABLE frame_metrics;").unwrap();
+    drop(c);
+    let report = detail(d.path(), 2 * S, false).unwrap().text;
+    assert!(report.contains("CPU 70.00%"), "{report}");
+    assert!(!report.contains("Disk"), "{report}");
+
+    let mut writer = Writer::new(d.path(), 2 * S).unwrap();
+    put(&mut writer, sample(2 * S, 3 * S, vec![]));
+    let report = detail(d.path(), 3 * S, false).unwrap().text;
+    assert!(
+        report.contains("Disk   Read unknown  Write unknown"),
+        "{report}"
+    );
 }
 
 #[test]

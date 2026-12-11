@@ -10,10 +10,19 @@ pub struct Sample {
     pub busy_ticks: i64,
     pub ram_used: i64, // bytes
     pub ram_total: i64,
+    pub metrics: Metrics,
     pub processes: Vec<Process>,
     pub interfaces: Vec<Interface>,
     pub partial: bool, // some procfs data was unreadable or reset
     pub scan_us: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Metrics {
+    pub disk_read_bytes: Option<i64>,
+    pub disk_write_bytes: Option<i64>,
+    pub memory_some_us: Option<i64>,
+    pub memory_full_us: Option<i64>,
 }
 
 #[derive(Debug, Clone)]

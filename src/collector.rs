@@ -1,4 +1,4 @@
-use crate::model::{Interface, Process, Reading, Sample};
+use crate::model::{Interface, Metrics, Process, Reading, Sample};
 use chrono::Utc;
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -65,6 +65,20 @@ struct Baseline {
     cpu: CpuCounters,
     interfaces: HashMap<String, NetCounters>,
     processes: HashMap<i64, ProcessCounters>,
+    disk: Option<HashMap<String, DiskCounters>>,
+    memory_psi: Option<PressureCounters>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskCounters {
+    read_sectors: u64,
+    write_sectors: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PressureCounters {
+    some_us: u64,
+    full_us: u64,
 }
 
 struct CpuCounters([u64; 8]);
@@ -126,6 +140,8 @@ impl Collector {
             }
         };
         let processes = read_processes(self.page_size, &mut partial);
+        let disk = read_disk_counters();
+        let memory_psi = read_memory_psi();
         let scan_us = clock_us(libc::CLOCK_MONOTONIC)? - stamp.monotonic_us;
 
         let baseline = Baseline {
@@ -136,6 +152,8 @@ impl Collector {
                 .iter()
                 .map(|process| (process.pid, process.counters))
                 .collect(),
+            disk,
+            memory_psi,
         };
         let reading = if let Some(previous) = self.previous.as_ref() {
             let interval = stamp
@@ -188,6 +206,28 @@ impl Collector {
                             }
                         })
                         .collect();
+                    let metrics = Metrics {
+                        disk_read_bytes: disk_delta(
+                            baseline.disk.as_ref(),
+                            previous.disk.as_ref(),
+                            true,
+                        ),
+                        disk_write_bytes: disk_delta(
+                            baseline.disk.as_ref(),
+                            previous.disk.as_ref(),
+                            false,
+                        ),
+                        memory_some_us: pressure_delta(
+                            baseline.memory_psi,
+                            previous.memory_psi,
+                            true,
+                        ),
+                        memory_full_us: pressure_delta(
+                            baseline.memory_psi,
+                            previous.memory_psi,
+                            false,
+                        ),
+                    };
                     Reading::Sample(Sample {
                         start_us: previous.stamp.wall_us,
                         end_us: stamp.wall_us,
@@ -197,6 +237,7 @@ impl Collector {
                         busy_ticks,
                         ram_used,
                         ram_total,
+                        metrics,
                         processes,
                         interfaces,
                         partial,
@@ -304,6 +345,97 @@ fn invalid(message: &'static str) -> io::Error {
 
 fn counter_delta(new: u64, old: u64) -> Option<i64> {
     i64::try_from(new.checked_sub(old)?).ok()
+}
+
+fn read_disk_counters() -> Option<HashMap<String, DiskCounters>> {
+    let text = fs::read_to_string("/proc/diskstats").ok()?;
+    let mut devices = HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let major = fields.next()?.parse::<u32>().ok()?;
+        let minor = fields.next()?.parse::<u32>().ok()?;
+        let name = fields.next()?;
+        let values: Vec<u64> = fields.map(str::parse).collect::<Result<_, _>>().ok()?;
+        if values.len() < 7 {
+            return None;
+        }
+        let sysfs = format!("/sys/dev/block/{major}:{minor}");
+        let path = fs::canonicalize(&sysfs).ok()?;
+        // Whole hardware-backed devices only: partitions and virtual stacks (loop,
+        // device mapper, md, ram disks, etc.) are omitted to avoid double counting.
+        if path.join("partition").exists()
+            || !path.join("device").exists()
+            || path.to_string_lossy().contains("/virtual/")
+        {
+            continue;
+        }
+        devices.insert(
+            name.to_owned(),
+            DiskCounters {
+                read_sectors: values[2],
+                write_sectors: values[6],
+            },
+        );
+    }
+    (!devices.is_empty()).then_some(devices)
+}
+
+fn disk_delta(
+    new: Option<&HashMap<String, DiskCounters>>,
+    old: Option<&HashMap<String, DiskCounters>>,
+    read: bool,
+) -> Option<i64> {
+    let (new, old) = (new?, old?);
+    if new.len() != old.len() || new.keys().any(|name| !old.contains_key(name)) {
+        return None;
+    }
+    let sectors = new.iter().try_fold(0_u64, |sum, (name, counters)| {
+        let previous = old.get(name)?;
+        let (now, before) = if read {
+            (counters.read_sectors, previous.read_sectors)
+        } else {
+            (counters.write_sectors, previous.write_sectors)
+        };
+        sum.checked_add(now.checked_sub(before)?)
+    })?;
+    i64::try_from(sectors.checked_mul(512)?).ok()
+}
+
+fn read_memory_psi() -> Option<PressureCounters> {
+    parse_memory_psi(&fs::read_to_string("/proc/pressure/memory").ok()?)
+}
+
+fn parse_memory_psi(text: &str) -> Option<PressureCounters> {
+    fn total(line: &str) -> Option<u64> {
+        line.split_ascii_whitespace()
+            .find_map(|field| field.strip_prefix("total=")?.parse().ok())
+    }
+    let mut some = None;
+    let mut full = None;
+    for line in text.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        match fields.next()? {
+            "some" => some = total(line),
+            "full" => full = total(line),
+            _ => return None,
+        }
+    }
+    Some(PressureCounters {
+        some_us: some?,
+        full_us: full?,
+    })
+}
+
+fn pressure_delta(
+    new: Option<PressureCounters>,
+    old: Option<PressureCounters>,
+    some: bool,
+) -> Option<i64> {
+    let (new, old) = (new?, old?);
+    counter_delta(
+        if some { new.some_us } else { new.full_us },
+        if some { old.some_us } else { old.full_us },
+    )
 }
 
 fn memory(text: &str) -> io::Result<(i64, i64)> {
@@ -520,6 +652,63 @@ mod tests {
         assert_eq!(counters.start_ticks, 1500);
         assert_eq!(rss, 73_728);
         assert!(parse_process("1 (truncated) S 1", 4096).is_none());
+    }
+
+    #[test]
+    fn disk_throughput_uses_whole_device_sector_deltas() {
+        let old = HashMap::from([
+            (
+                "sda".to_owned(),
+                DiskCounters {
+                    read_sectors: 10,
+                    write_sectors: 20,
+                },
+            ),
+            (
+                "nvme0n1".to_owned(),
+                DiskCounters {
+                    read_sectors: 100,
+                    write_sectors: 200,
+                },
+            ),
+        ]);
+        let new = HashMap::from([
+            (
+                "sda".to_owned(),
+                DiskCounters {
+                    read_sectors: 15,
+                    write_sectors: 27,
+                },
+            ),
+            (
+                "nvme0n1".to_owned(),
+                DiskCounters {
+                    read_sectors: 101,
+                    write_sectors: 203,
+                },
+            ),
+        ]);
+        assert_eq!(disk_delta(Some(&new), Some(&old), true), Some(6 * 512));
+        assert_eq!(disk_delta(Some(&new), Some(&old), false), Some(10 * 512));
+        assert_eq!(disk_delta(None, Some(&old), true), None);
+        let reset = HashMap::from([(
+            "sda".to_owned(),
+            DiskCounters {
+                read_sectors: 1,
+                write_sectors: 1,
+            },
+        )]);
+        assert_eq!(disk_delta(Some(&reset), Some(&old), true), None);
+    }
+
+    #[test]
+    fn memory_psi_reports_cumulative_microsecond_deltas() {
+        let old = parse_memory_psi("some avg10=0.00 avg60=0.00 avg300=0.00 total=120\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=50\n").unwrap();
+        let new = parse_memory_psi("some avg10=0.01 avg60=0.00 avg300=0.00 total=172\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=55\n").unwrap();
+        assert_eq!(pressure_delta(Some(new), Some(old), true), Some(52));
+        assert_eq!(pressure_delta(Some(new), Some(old), false), Some(5));
+        assert_eq!(pressure_delta(Some(old), Some(new), true), None);
+        assert!(parse_memory_psi("some avg10=0 total=1\n").is_none());
     }
 
     #[test]

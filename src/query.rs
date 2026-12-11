@@ -1,4 +1,5 @@
 use crate::Result;
+use crate::model::Metrics;
 use crate::store::{partitions, reader, utc_day};
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -329,7 +330,7 @@ pub fn detail_with_options(dir: &Path, at_us: i64, options: ReportOptions) -> Re
             "SELECT epoch,elapsed_us,total_ticks,busy_ticks,ram_used,ram_total,partial FROM frames WHERE id=?",[f.id],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
         let mut text = format!(
-            "Interval ({}, {}] local\nCPU {:.2}% (interval average)  RAM {:.2} / {:.2} MiB  Coverage: {}\nInterfaces\n",
+            "Interval ({}, {}] local\nCPU {:.2}% (interval average)  RAM {:.2} / {:.2} MiB  Coverage: {}\n",
             local(f.start),
             local(f.end),
             100.0 * busy as f64 / total as f64,
@@ -341,6 +342,39 @@ pub fn detail_with_options(dir: &Path, at_us: i64, options: ReportOptions) -> Re
                 "sampled"
             }
         );
+        // Older day files predate frame_metrics. Keep their detail output byte
+        // for byte compatible by omitting this section when the table is absent.
+        let has_metrics: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='frame_metrics')",
+            [], |r| r.get(0),
+        )?;
+        if has_metrics {
+            let metrics = db
+                .query_row(
+                    "SELECT disk_read_bytes,disk_write_bytes,memory_some_us,memory_full_us FROM frame_metrics WHERE frame=?",
+                    [f.id],
+                    |row| Ok(Metrics {
+                        disk_read_bytes: row.get(0)?,
+                        disk_write_bytes: row.get(1)?,
+                        memory_some_us: row.get(2)?,
+                        memory_full_us: row.get(3)?,
+                    }),
+                )
+                .optional()?.unwrap_or_default();
+            writeln!(
+                text,
+                "Disk   Read {}  Write {}",
+                rate(metrics.disk_read_bytes, elapsed),
+                rate(metrics.disk_write_bytes, elapsed)
+            )?;
+            writeln!(
+                text,
+                "Memory PSI   Some {}  Full {}",
+                percent(metrics.memory_some_us, elapsed),
+                percent(metrics.memory_full_us, elapsed)
+            )?;
+        }
+        text.push_str("Interfaces\n");
         let mut net =
             db.prepare("SELECT name,rx,tx FROM interfaces WHERE frame=? ORDER BY name")?;
         let mut rows = net.query([f.id])?;
@@ -362,4 +396,11 @@ pub fn detail_with_options(dir: &Path, at_us: i64, options: ReportOptions) -> Re
             local(at_us)
         ),
     })
+}
+
+fn percent(stall_us: Option<i64>, elapsed_us: i64) -> String {
+    stall_us.map_or_else(
+        || "unknown".into(),
+        |us| format!("{:.2}%", 100.0 * us as f64 / elapsed_us as f64),
+    )
 }

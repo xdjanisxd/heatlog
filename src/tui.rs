@@ -13,10 +13,9 @@ use crate::query::{Point, ReportOptions, SortField, SortOrder, detail_with_optio
 mod chart;
 mod input;
 
-use chart::bucket_ranges;
+use chart::{LABEL_WIDTH, bucket_ranges, percent_chart};
 use input::{Input, Key};
 
-const LABEL_WIDTH: usize = 7;
 const STDIN: libc::c_int = libc::STDIN_FILENO;
 const STDOUT: libc::c_int = libc::STDOUT_FILENO;
 const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
@@ -267,6 +266,7 @@ struct Timeline {
     window: Option<(i64, i64)>,
     latest_end: Option<i64>,
     zoom: Zoom,
+    automatic_axis: bool,
     by_process: bool,
     sort: SortOrder,
     report: String,
@@ -285,6 +285,7 @@ impl Timeline {
             window: None,
             latest_end: None,
             zoom: Zoom::Samples,
+            automatic_axis: true,
             by_process: false,
             sort: SortOrder {
                 field: SortField::Cpu,
@@ -594,6 +595,10 @@ impl Timeline {
                 self.scroll = None;
                 return Ok(true);
             }
+            Key::Axis => {
+                self.automatic_axis = !self.automatic_axis;
+                return Ok(true);
+            }
             Key::Processes => self.by_process = !self.by_process,
             Key::SortField => {
                 let field = match self.sort.field {
@@ -634,17 +639,35 @@ impl Timeline {
         self.pin.is_some() && !self.points.is_empty() && height >= 16
     }
 
+    fn pin_rows(&self, height: usize) -> usize {
+        if self.plot_pin(height) {
+            4
+        } else {
+            usize::from(self.pin.is_some())
+        }
+    }
+
+    fn plot_rows(&self, height: usize) -> usize {
+        let detail = if height >= 24 && self.pin.is_none() {
+            10
+        } else if height >= 24 {
+            8
+        } else {
+            5
+        };
+        (height.saturating_sub(8 + self.pin_rows(height) + detail) / 2).min(7)
+    }
+
     fn detail_capacity(&self, height: usize) -> usize {
         if self.overlay.is_some() {
             return height.saturating_sub(4);
         }
-        let graph_rows = if self.points.is_empty() { 0 } else { 4 };
-        let pin_rows = if self.plot_pin(height) {
-            4
+        let graph_rows = if self.points.is_empty() {
+            0
         } else {
-            usize::from(self.pin.is_some())
+            4 + 2 * self.plot_rows(height)
         };
-        height.saturating_sub(4 + graph_rows + pin_rows)
+        height.saturating_sub(4 + graph_rows + self.pin_rows(height))
     }
 
     fn lines(&self, (width, height): (usize, usize)) -> Vec<String> {
@@ -715,7 +738,12 @@ impl Timeline {
         };
         lines.resize(height - 2, String::new());
         let navigation = if self.overlay.is_none() {
-            " ←/→ time  PgUp/Dn page  End latest  ↑/↓ detail".into()
+            let axis = if self.plot_rows(height) == 0 || !self.automatic_axis {
+                "0–100%"
+            } else {
+                "auto"
+            };
+            format!(" ←/→ time  PgUp/Dn page  End latest  ↑/↓ detail  a axis ({axis})")
         } else if let Some(point) = self.points.get(self.selected) {
             format!(" Selected date: {}", clock(point.end_us, "%Y-%m-%d"))
         } else {
@@ -744,30 +772,39 @@ impl Timeline {
                     ""
                 },
             ));
-            lines.push(sparkline(
-                " CPU % ",
-                "\x1b[38;5;75m",
-                ranges.iter().map(|range| {
-                    self.points[range.clone()]
-                        .iter()
-                        .filter_map(|point| point.cpu)
-                        .reduce(f64::max)
-                }),
-            ));
-            lines.push(sparkline(
-                " RAM % ",
-                "\x1b[38;5;114m",
-                ranges.iter().map(|range| {
-                    self.points[range.clone()]
-                        .iter()
-                        .filter_map(|point| point.ram)
-                        .reduce(f64::max)
-                }),
-            ));
             let column = ranges
                 .iter()
                 .position(|range| range.contains(&self.selected))
                 .unwrap_or(0);
+            let chosen = &self.points[self.selected];
+            let rows = self.plot_rows(height);
+            for (name, color, metric) in [
+                (
+                    "CPU %",
+                    "\x1b[38;5;75m",
+                    (|point: &Point| point.cpu) as fn(&Point) -> Option<f64>,
+                ),
+                ("RAM %", "\x1b[38;5;114m", |point: &Point| point.ram),
+            ] {
+                let values = ranges.iter().map(|range| {
+                    self.points[range.clone()]
+                        .iter()
+                        .filter_map(metric)
+                        .reduce(f64::max)
+                });
+                if rows == 0 {
+                    lines.push(sparkline(&format!(" {name} "), color, values));
+                } else {
+                    lines.extend(percent_chart(
+                        name,
+                        color,
+                        &values.collect::<Vec<_>>(),
+                        (column, metric(chosen)),
+                        rows,
+                        self.automatic_axis,
+                    ));
+                }
+            }
             lines.push(format!("       {}\x1b[1;36m▲\x1b[0m", " ".repeat(column)));
         }
         if let Some(pin) = &self.pin {
@@ -880,7 +917,7 @@ fn report_lines(report: &str, available: usize, scroll: Option<usize>) -> Vec<St
         .position(|line| line.starts_with("Applications") || line.starts_with("Processes"));
     if let (None, Some(interface), Some(apps)) = (scroll, interface, apps) {
         // Leave room for ranked rows if numerous interfaces fill the overview.
-        let keep_until = interface + 1 + available.saturating_sub(interface) / 3;
+        let keep_until = (interface + 1).max(available.saturating_sub(4));
         if keep_until + 1 < apps && apps + 3 > available {
             lines.splice(keep_until..apps, ["  … more interfaces (↓ details)"]);
         }

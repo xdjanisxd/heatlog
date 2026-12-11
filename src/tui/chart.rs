@@ -1,6 +1,93 @@
 use crate::query::Point;
 use std::ops::Range;
 
+pub(super) const LABEL_WIDTH: usize = 7;
+
+struct Scale {
+    low: f64,
+    high: f64,
+}
+
+impl Scale {
+    fn new(points: &[Option<f64>], automatic: bool) -> Self {
+        let full = Self {
+            low: 0.0,
+            high: 100.0,
+        };
+        if !automatic {
+            return full;
+        }
+        let mut values = points.iter().flatten().copied();
+        let Some(first) = values.next() else {
+            return full;
+        };
+        let (min, max) = values.fold((first, first), |(min, max), value| {
+            (min.min(value), max.max(value))
+        });
+        let span = max - min;
+        let step: f64 = if span <= 1.0 {
+            0.1
+        } else if span <= 10.0 {
+            1.0
+        } else {
+            5.0
+        };
+        let margin = (span * 0.08).max(step / 2.0);
+        Self {
+            low: (((min - margin) / step).floor() * step).clamp(0.0, 100.0 - step),
+            high: (((max + margin) / step).ceil() * step).clamp(step, 100.0),
+        }
+    }
+
+    fn levels(&self, value: f64, rows: usize) -> usize {
+        let position = ((value - self.low) / (self.high - self.low)).clamp(0.0, 1.0);
+        ((position * (rows * 8) as f64).round() as usize).max(1)
+    }
+}
+
+pub(super) fn percent_chart(
+    name: &str,
+    color: &str,
+    points: &[Option<f64>],
+    selected: (usize, Option<f64>),
+    rows: usize,
+    automatic: bool,
+) -> Vec<String> {
+    debug_assert!(rows > 0);
+    const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let scale = Scale::new(points, automatic);
+    let reading = selected
+        .1
+        .map_or_else(|| "unknown".into(), |pct| format!("{pct:.2}%"));
+    let axis = format!(" · Axis {:.2}–{:.2}%", scale.low, scale.high);
+    let mut result = vec![format!("{color} {name}\x1b[0m  Selected {reading}{axis}")];
+    let levels: Vec<_> = points
+        .iter()
+        .map(|pct| pct.map(|pct| scale.levels(pct, rows)))
+        .collect();
+    for row in (0..rows).rev() {
+        let tick = scale.low + (scale.high - scale.low) * (row + 1) as f64 / rows as f64;
+        let mut line = format!("\x1b[2m{tick:>6.2}\x1b[0m {color}");
+        for (column, level) in levels.iter().enumerate() {
+            let glyph = match level {
+                Some(height) => BARS[height.saturating_sub(row * 8).min(8)],
+                None if row == 0 => '·',
+                None => ' ',
+            };
+            if column == selected.0 && glyph != ' ' {
+                line.push_str("\x1b[38;5;220m");
+                line.push(glyph);
+                line.push_str(color);
+            } else {
+                line.push(glyph);
+            }
+        }
+        line.push_str("\x1b[0m");
+        result.push(line);
+    }
+    result
+}
+
 /// Split a chronological point series into equal time slots.
 ///
 /// Each returned range indexes `points`; slots are `(left, right]`, so the
@@ -43,7 +130,7 @@ pub(super) fn bucket_ranges(
 
 #[cfg(test)]
 mod tests {
-    use super::bucket_ranges;
+    use super::{Scale, bucket_ranges, percent_chart};
     use crate::query::Point;
     use std::ops::Range;
 
@@ -61,6 +148,32 @@ mod tests {
 
     fn indices(ranges: &[Range<usize>]) -> Vec<Vec<usize>> {
         ranges.iter().map(|r| r.clone().collect()).collect()
+    }
+
+    #[test]
+    fn local_axis_separates_close_readings_without_changing_their_value() {
+        let points = [Some(69.90), Some(70.05), Some(70.20), None];
+        let scale = Scale::new(&points, true);
+        assert!(scale.low <= 69.9 && scale.high >= 70.2 && scale.high - scale.low < 1.0);
+        assert!(scale.levels(69.90, 3) + 8 < scale.levels(70.20, 3));
+
+        let lines = percent_chart("RAM %", "", &points, (1, points[1]), 3, true);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("Selected 70.05%"));
+        assert!(lines[3].contains("·"));
+        let fixed = percent_chart("RAM %", "", &points, (1, points[1]), 3, false);
+        assert!(fixed[0].contains("Axis 0.00–100.00%"));
+    }
+
+    #[test]
+    fn selection_colors_only_the_filled_part_of_the_bar() {
+        for color in ["\x1b[38;5;75m", "\x1b[38;5;114m"] {
+            let points = [Some(12.5), Some(12.5), Some(100.0)];
+            let lines = percent_chart("Usage %", color, &points, (1, points[1]), 2, false);
+            assert!(lines[1].ends_with(&format!("{color}  █\x1b[0m")));
+            assert!(lines[2].ends_with(&format!("{color}▂\x1b[38;5;220m▂{color}█\x1b[0m")));
+            assert!(lines.iter().all(|line| !line.contains("\x1b[7m")));
+        }
     }
 
     #[test]

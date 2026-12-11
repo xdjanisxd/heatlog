@@ -18,6 +18,7 @@ pub(super) enum Key {
     Unpin,
     ZoomIn,
     ZoomOut,
+    Axis,
     Enter,
     Cancel,
     Backspace,
@@ -92,6 +93,7 @@ impl Input {
             b'u' => Some(Key::Unpin),
             b'+' | b'=' => Some(Key::ZoomIn),
             b'-' => Some(Key::ZoomOut),
+            b'a' => Some(Key::Axis),
             _ => None,
         }
     }

@@ -31,6 +31,8 @@ heatlog tui
 | Unattributed CPU | Sistem ve ölçülebilen süreçlerin CPU sayaçları arasındaki farktır. Kesme süreleri ve kapanan süreçler bu farka dahildir. Süreç taraması ile sistem sayacının okunduğu anlar farklı olduğundan küçük negatif farklar oluşabilir. |
 | RAM | Sistem kullanımı `MemTotal − MemAvailable` değeridir. Süreçler için aralık sonundaki RSS gösterilir. Paylaşılan sayfalar toplam RSS'ye birden fazla kez girebilir. |
 | Ağ | Her arayüzün RX/TX bayt farkı gerçek ölçüm süresine bölünür. Fiziksel arayüz, VPN ve loopback ayrı satırlarda gösterilir. |
+| Disk | Donanıma bağlı bütün disklerin okuma ve yazma hızları B/s olarak gösterilir. Bölümler ve sanal katmanlar toplamın dışında tutulur. [Linux disk sayaçları](https://docs.kernel.org/admin-guide/iostats.html) |
+| Bellek baskısı | `Some` ölçüm aralığında en az bir görevin, `Full` tüm boşta olmayan görevlerin aynı anda bellek yüzünden beklediği sürenin yüzdesidir. [Linux PSI](https://docs.kernel.org/accounting/psi.html) |
 
 Uygulamalar çalıştırılabilir dosyanın aygıt ve inode numarasına göre gruplanır. Bu kimliğe erişilemeyen süreçler adlarıyla gruplanır ve `[name only]` etiketi alır. `--by process` aynı ölçümü PID düzeyinde açar. Komut satırı argümanları kaydedilmez.
 
@@ -39,6 +41,8 @@ Toplayıcı ilk okumada sayaç tabanını kurar. Yeniden başlatma, askı, atlan
 ## Terminal arayüzü
 
 İlk ekranda CPU/RAM geçmişi, seçili aralığın uygulamaları ve arayüz hızları görünür. Sol/sağ oklarla aralık, Page Up/Page Down ile sayfa değiştirin. Yukarı/aşağı oklar ayrıntıları kaydırır. `p` uygulama ve süreç görünümleri arasında geçiş yapar, End son kayıtları yükler, `q` çıkar.
+
+CPU ve RAM grafikleri, görünen aralığa göre ayrı ayrı ölçeklenir. Başlık seçili kaydın yüzdesini ve eksen sınırlarını gösterir. `a` ile otomatik ölçek ve sabit %0–100 ekseni arasında geçiş yapabilirsiniz. Kısa terminallerde grafikler tek satıra sığar.
 
 Uygulama ve süreç listeleri başlangıçta CPU kullanımına göre azalan sıradadır. `s` CPU, RAM ve ad arasında geçiş yapar. CPU ve RAM için ilk yön çoktan aza, ad için A'dan Z'ye doğrudur. `r` yönü tersine çevirir. Başlıktaki `Sort` alanı seçili ölçütü ve yönü gösterir.
 

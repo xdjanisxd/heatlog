@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS changes (
 CREATE TABLE IF NOT EXISTS interfaces (
  frame INTEGER NOT NULL, name TEXT NOT NULL, rx INTEGER, tx INTEGER, PRIMARY KEY(frame,name)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS frame_metrics (
+ frame INTEGER PRIMARY KEY, disk_read_bytes INTEGER, disk_write_bytes INTEGER,
+ memory_some_us INTEGER, memory_full_us INTEGER
+) WITHOUT ROWID;
 COMMIT;
 ";
 
@@ -223,6 +227,16 @@ impl Writer {
                     id
                 };
                 tx.execute("UPDATE frames SET epoch=? WHERE id=?", params![epoch, id])?;
+                tx.execute(
+                    "INSERT INTO frame_metrics VALUES(?,?,?,?,?)",
+                    params![
+                        id,
+                        sample.metrics.disk_read_bytes,
+                        sample.metrics.disk_write_bytes,
+                        sample.metrics.memory_some_us,
+                        sample.metrics.memory_full_us
+                    ],
+                )?;
                 let next = save_processes(&tx, sample, id, epoch, &day.active)?;
                 {
                     let mut insert = tx.prepare_cached("INSERT INTO interfaces VALUES(?,?,?,?)")?;
