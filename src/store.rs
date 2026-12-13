@@ -22,14 +22,15 @@ CREATE TABLE IF NOT EXISTS processes (
 );
 CREATE TABLE IF NOT EXISTS changes (
  epoch INTEGER NOT NULL, proc INTEGER NOT NULL, frame INTEGER NOT NULL,
- cpu INTEGER, rss INTEGER, PRIMARY KEY(epoch,proc,frame)
+ cpu INTEGER, rss INTEGER, disk_read_bytes INTEGER, disk_write_bytes INTEGER,
+ PRIMARY KEY(epoch,proc,frame)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS interfaces (
  frame INTEGER NOT NULL, name TEXT NOT NULL, rx INTEGER, tx INTEGER, PRIMARY KEY(frame,name)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS frame_metrics (
  frame INTEGER PRIMARY KEY, disk_read_bytes INTEGER, disk_write_bytes INTEGER,
- memory_some_us INTEGER, memory_full_us INTEGER
+ memory_some_us INTEGER, memory_full_us INTEGER, cpu_temp_milli_c INTEGER
 ) WITHOUT ROWID;
 COMMIT;
 ";
@@ -109,6 +110,28 @@ fn has_frames(conn: &Connection) -> Result<bool> {
     )?)
 }
 
+// Older daily partitions are upgraded in place as they are opened for writing.
+// NULL is the historical value: old data did not record these metrics.
+fn ensure_column(conn: &Connection, table: &str, column: &str, declaration: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|name| name == column) {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+        ))?;
+    }
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "changes", "disk_read_bytes", "INTEGER")?;
+    ensure_column(conn, "changes", "disk_write_bytes", "INTEGER")?;
+    ensure_column(conn, "frame_metrics", "cpu_temp_milli_c", "INTEGER")?;
+    Ok(())
+}
+
 fn prune(dir: &Path, day: NaiveDate) -> Result<()> {
     let oldest = day
         .checked_sub_days(Days::new(6))
@@ -136,6 +159,8 @@ struct Active {
     exe_id: Option<(u64, u64)>,
     cpu: Option<i64>,
     rss: i64,
+    disk_read_bytes: Option<i64>,
+    disk_write_bytes: Option<i64>,
 }
 
 struct Day {
@@ -198,6 +223,7 @@ impl Writer {
             }
             conn.execute_batch("PRAGMA wal_autocheckpoint=64; PRAGMA journal_size_limit=262144;")?;
             conn.execute_batch(SCHEMA)?;
+            migrate(&conn)?;
             self.day = Some(Day {
                 date,
                 conn,
@@ -228,13 +254,14 @@ impl Writer {
                 };
                 tx.execute("UPDATE frames SET epoch=? WHERE id=?", params![epoch, id])?;
                 tx.execute(
-                    "INSERT INTO frame_metrics VALUES(?,?,?,?,?)",
+                    "INSERT INTO frame_metrics(frame,disk_read_bytes,disk_write_bytes,memory_some_us,memory_full_us,cpu_temp_milli_c) VALUES(?,?,?,?,?,?)",
                     params![
                         id,
                         sample.metrics.disk_read_bytes,
                         sample.metrics.disk_write_bytes,
                         sample.metrics.memory_some_us,
-                        sample.metrics.memory_full_us
+                        sample.metrics.memory_full_us,
+                        sample.metrics.cpu_temp_milli_c
                     ],
                 )?;
                 let next = save_processes(&tx, sample, id, epoch, &day.active)?;
@@ -303,7 +330,7 @@ fn save_processes(
     let mut insert = tx.prepare_cached(
         "INSERT INTO processes(boot,pid,start_ticks,name,exe,file_id) VALUES(?,?,?,?,?,?) RETURNING id",
     )?;
-    let mut change = tx.prepare_cached("INSERT INTO changes VALUES(?,?,?,?,?)")?;
+    let mut change = tx.prepare_cached("INSERT INTO changes(epoch,proc,frame,cpu,rss,disk_read_bytes,disk_write_bytes) VALUES(?,?,?,?,?,?,?)")?;
     let mut next = HashMap::with_capacity(sample.processes.len());
     for p in &sample.processes {
         let key = (p.pid, p.start_ticks);
@@ -314,7 +341,15 @@ fn save_processes(
             old.proc_id
         } else {
             if let Some(old) = prev {
-                change.execute(params![epoch, old.proc_id, id, None::<i64>, None::<i64>])?;
+                change.execute(params![
+                    epoch,
+                    old.proc_id,
+                    id,
+                    None::<i64>,
+                    None::<i64>,
+                    None::<i64>,
+                    None::<i64>
+                ])?;
             }
             let file_id = p
                 .exe_id
@@ -333,8 +368,21 @@ fn save_processes(
                 None => insert.query_row(key_params, |r| r.get(0))?,
             }
         };
-        if same.is_none_or(|old| old.cpu != p.cpu_ticks || old.rss != p.rss) {
-            change.execute(params![epoch, proc_id, id, p.cpu_ticks, p.rss])?;
+        if same.is_none_or(|old| {
+            old.cpu != p.cpu_ticks
+                || old.rss != p.rss
+                || old.disk_read_bytes != p.disk_read_bytes
+                || old.disk_write_bytes != p.disk_write_bytes
+        }) {
+            change.execute(params![
+                epoch,
+                proc_id,
+                id,
+                p.cpu_ticks,
+                p.rss,
+                p.disk_read_bytes,
+                p.disk_write_bytes
+            ])?;
         }
         next.insert(
             key,
@@ -345,13 +393,23 @@ fn save_processes(
                 exe_id: p.exe_id,
                 cpu: p.cpu_ticks,
                 rss: p.rss,
+                disk_read_bytes: p.disk_read_bytes,
+                disk_write_bytes: p.disk_write_bytes,
             },
         );
     }
     if epoch != id {
         for (key, old) in active {
             if !next.contains_key(key) {
-                change.execute(params![epoch, old.proc_id, id, None::<i64>, None::<i64>])?;
+                change.execute(params![
+                    epoch,
+                    old.proc_id,
+                    id,
+                    None::<i64>,
+                    None::<i64>,
+                    None::<i64>,
+                    None::<i64>
+                ])?;
             }
         }
     }

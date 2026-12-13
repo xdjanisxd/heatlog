@@ -89,6 +89,54 @@ pub(super) fn percent_chart(
     result
 }
 
+/// Render one rate series as a compact graph with its selected reading.
+/// Values are scaled to the peak visible in the current time window.
+pub(super) fn rate_chart(
+    name: &str,
+    color: &str,
+    points: &[Option<f64>],
+    selected: (usize, Option<f64>),
+) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let peak = points
+        .iter()
+        .flatten()
+        .copied()
+        .reduce(f64::max)
+        .unwrap_or(0.0);
+    let reading = selected.1.map_or_else(|| "—".into(), format_rate);
+    let mut line = format!("{name:<7}{color}");
+    for (column, value) in points.iter().enumerate() {
+        let glyph = value.map_or('·', |rate| {
+            BARS[((rate / peak.max(1.0) * 7.0).round() as usize).min(7)]
+        });
+        if column == selected.0 {
+            line.push_str(SELECTED_COLOR);
+            line.push(glyph);
+            line.push_str(color);
+        } else {
+            line.push(glyph);
+        }
+    }
+    line.push_str(&format!("\x1b[0m {reading:>11}"));
+    line
+}
+
+pub(super) fn format_rate(value: f64) -> String {
+    let units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
+    let mut scaled = value.max(0.0);
+    let mut unit = 0;
+    while scaled >= 1024.0 && unit + 1 < units.len() {
+        scaled /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{scaled:.0} {}", units[unit])
+    } else {
+        format!("{scaled:.1} {}", units[unit])
+    }
+}
+
 /// Split a chronological point series into equal time slots.
 ///
 /// Each returned range indexes `points`; slots are `(left, right]`, so the
@@ -131,7 +179,7 @@ pub(super) fn bucket_ranges(
 
 #[cfg(test)]
 mod tests {
-    use super::{Scale, bucket_ranges, percent_chart};
+    use super::{SELECTED_COLOR, Scale, bucket_ranges, format_rate, percent_chart, rate_chart};
     use crate::query::Point;
     use std::ops::Range;
 
@@ -143,6 +191,12 @@ mod tests {
                 end_us,
                 cpu: Some(end_us as f64),
                 ram: None,
+                cpu_temp_c: None,
+                net_rx_bytes_per_sec: None,
+                net_tx_bytes_per_sec: None,
+                net_interface: None,
+                disk_read_bytes_per_sec: None,
+                disk_write_bytes_per_sec: None,
             })
             .collect()
     }
@@ -216,5 +270,29 @@ mod tests {
             indices(&bucket_ranges(&data, i64::MIN, i64::MAX, 2)),
             vec![vec![0], vec![1, 2]]
         );
+    }
+
+    #[test]
+    fn rate_graph_formats_readings_and_scales_to_visible_peak() {
+        let color = "\x1b[38;5;75m";
+        let points = vec![Some(1.0); 61];
+        let graph = rate_chart("Write", color, &points, (60, Some(123.4 * 1024.0 * 1024.0)));
+        assert!(graph.contains("123.4 MiB/s"));
+        assert!(graph.contains(&format!("{SELECTED_COLOR}█{color}")));
+        assert_eq!(visible_width(&graph), 80);
+        assert_eq!(format_rate(0.0), "0 B/s");
+    }
+
+    fn visible_width(text: &str) -> usize {
+        let mut chars = text.chars().peekable();
+        let mut width = 0;
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                while chars.next().is_some_and(|ch| ch != 'm') {}
+            } else {
+                width += 1;
+            }
+        }
+        width
     }
 }

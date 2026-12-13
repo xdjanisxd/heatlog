@@ -3,18 +3,22 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, Utc};
 
 use crate::query::apps::{Application, ApplicationPoint, application_history, search_applications};
-use crate::query::timeline::{frame_at_or_nearest, history_forward, history_window};
-use crate::query::{Point, ReportOptions, SortField, SortOrder, detail_with_options, history};
+use crate::query::timeline::{frame_at_or_nearest, history_forward, history_window, latest_end};
+use crate::query::{
+    DetailRow, Point, ReportOptions, SortField, SortOrder, detail_with_options, history,
+};
 
 mod chart;
 mod input;
 
-use chart::{LABEL_WIDTH, SELECTED_COLOR, bucket_ranges, percent_chart};
+use chart::{LABEL_WIDTH, SELECTED_COLOR, bucket_ranges, percent_chart, rate_chart};
 use input::{Input, Key};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const STDIN: libc::c_int = libc::STDIN_FILENO;
 const STDOUT: libc::c_int = libc::STDOUT_FILENO;
@@ -24,9 +28,10 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 pub fn run(dir: &Path) -> crate::Result<()> {
     let mut terminal = Terminal::open()?;
     let mut size = terminal_size()?;
-    let mut timeline = Timeline::open(dir, size.0.saturating_sub(LABEL_WIDTH).max(1))?;
+    let mut timeline = Timeline::open(dir, size.0.saturating_sub(LABEL_WIDTH + 12).max(1))?;
     let mut input = Input::default();
     let mut bytes = [0_u8; 32];
+    let mut last_live_poll = Instant::now();
 
     loop {
         terminal.draw(&timeline.lines(size), size.1)?;
@@ -40,6 +45,10 @@ pub fn run(dir: &Path) -> crate::Result<()> {
             {
                 redraw |= timeline.update(dir, key, size.1)?;
             }
+            if len == 0 && last_live_poll.elapsed() >= Duration::from_secs(1) {
+                last_live_poll = Instant::now();
+                redraw |= timeline.poll_live(dir)?;
+            }
             for &byte in &bytes[..len] {
                 if let Some(key) = input.decode(byte, timeline.editing()) {
                     if key == Key::Quit {
@@ -52,7 +61,7 @@ pub fn run(dir: &Path) -> crate::Result<()> {
             let new_size = terminal_size()?;
             if redraw || new_size != size {
                 size = new_size;
-                timeline.page_size = size.0.saturating_sub(LABEL_WIDTH).max(1);
+                timeline.page_size = size.0.saturating_sub(LABEL_WIDTH + 12).max(1);
                 break;
             }
         }
@@ -265,11 +274,13 @@ struct Timeline {
     page_size: usize,
     window: Option<(i64, i64)>,
     latest_end: Option<i64>,
+    live: bool,
     zoom: Zoom,
     automatic_axis: bool,
     by_process: bool,
     sort: SortOrder,
     report: String,
+    application_rows: Vec<DetailRow>,
     scroll: Option<usize>,
     overlay: Option<Overlay>,
     notice: String,
@@ -284,6 +295,7 @@ impl Timeline {
             page_size,
             window: None,
             latest_end: None,
+            live: false,
             zoom: Zoom::Samples,
             automatic_axis: true,
             by_process: false,
@@ -292,6 +304,7 @@ impl Timeline {
                 ascending: false,
             },
             report: String::new(),
+            application_rows: Vec::new(),
             scroll: None,
             overlay: None,
             notice: String::new(),
@@ -302,14 +315,41 @@ impl Timeline {
     }
 
     fn latest(&mut self, dir: &Path) -> crate::Result<()> {
-        self.latest_end = history(dir, i64::MAX, 1)?.first().map(|point| point.end_us);
-        if let Some(end) = self.latest_end {
+        self.refresh_latest(dir, true, false).map(|_| ())
+    }
+
+    fn refresh_latest(
+        &mut self,
+        dir: &Path,
+        force: bool,
+        preserve_scroll: bool,
+    ) -> crate::Result<bool> {
+        let end = latest_end(dir)?;
+        if end == self.latest_end && !force {
+            return Ok(false);
+        }
+        let scroll = self.scroll;
+        self.latest_end = end;
+        if let Some(end) = end {
             self.load_ending(dir, end)?;
         } else {
             self.points.clear();
             self.window = None;
+            self.selected = 0;
+            self.refresh_pin(dir)?;
         }
-        self.refresh_detail(dir)
+        self.refresh_detail(dir)?;
+        if preserve_scroll {
+            self.scroll = scroll;
+        }
+        Ok(true)
+    }
+
+    fn poll_live(&mut self, dir: &Path) -> crate::Result<bool> {
+        if !self.live || self.overlay.is_some() {
+            return Ok(false);
+        }
+        self.refresh_latest(dir, false, true)
     }
 
     fn load_ending(&mut self, dir: &Path, through: i64) -> crate::Result<()> {
@@ -339,16 +379,21 @@ impl Timeline {
     }
 
     fn refresh_detail(&mut self, dir: &Path) -> crate::Result<()> {
-        self.report = match self.points.get(self.selected) {
+        let detail = match self.points.get(self.selected) {
             Some(point) => {
                 let options = ReportOptions {
                     by_process: self.by_process,
                     sort: Some(self.sort),
                 };
-                detail_with_options(dir, point.end_us, options)?.text
+                detail_with_options(dir, point.end_us, options)?
             }
-            None => "No recorded history.".into(),
+            None => crate::query::Detail {
+                text: "No recorded history.".into(),
+                rows: Vec::new(),
+            },
         };
+        self.report = detail.text;
+        self.application_rows = detail.rows;
         self.scroll = None;
         Ok(())
     }
@@ -555,21 +600,42 @@ impl Timeline {
             return Ok(true);
         }
         self.notice.clear();
+        let pauses_live = matches!(
+            key,
+            Key::Older
+                | Key::Newer
+                | Key::PageOlder
+                | Key::PageNewer
+                | Key::First
+                | Key::Jump
+                | Key::Search
+        );
+        let stopped_live = pauses_live && self.live;
+        if pauses_live {
+            self.live = false;
+        }
         match key {
             Key::Older | Key::Newer if self.select_column(key) => {}
             Key::Older | Key::PageOlder => {
                 if !self.older_page(dir)? {
-                    return Ok(false);
+                    return Ok(stopped_live);
                 }
             }
             Key::Newer | Key::PageNewer => {
                 if !self.newer_page(dir)? {
-                    return Ok(false);
+                    return Ok(stopped_live);
                 }
             }
             Key::First => self.selected = 0,
             Key::Latest => {
                 self.latest(dir)?;
+                return Ok(true);
+            }
+            Key::Live => {
+                self.live = !self.live;
+                if self.live {
+                    self.refresh_latest(dir, true, false)?;
+                }
                 return Ok(true);
             }
             Key::ZoomIn | Key::ZoomOut => {
@@ -603,7 +669,9 @@ impl Timeline {
             Key::SortField => {
                 let field = match self.sort.field {
                     SortField::Cpu => SortField::Ram,
-                    SortField::Ram => SortField::Name,
+                    SortField::Ram => SortField::DiskRead,
+                    SortField::DiskRead => SortField::DiskWrite,
+                    SortField::DiskWrite => SortField::Name,
                     SortField::Name => SortField::Cpu,
                 };
                 self.sort = SortOrder {
@@ -622,7 +690,7 @@ impl Timeline {
                     .lines()
                     .count()
                     .saturating_sub(self.detail_capacity(height));
-                self.scroll = Some(self.scroll.map_or(1, |row| row + 1).min(last));
+                self.scroll = Some(self.scroll.map_or(0, |row| row + 1).min(last));
                 return Ok(true);
             }
             Key::Overview => {
@@ -648,14 +716,15 @@ impl Timeline {
     }
 
     fn plot_rows(&self, height: usize) -> usize {
-        let detail = if height >= 24 && self.pin.is_none() {
-            10
-        } else if height >= 24 {
-            8
+        if height >= 32 {
+            4
+        } else if height >= 26 {
+            3
+        } else if height >= 18 {
+            2
         } else {
-            5
-        };
-        (height.saturating_sub(8 + self.pin_rows(height) + detail) / 2).min(7)
+            1
+        }
     }
 
     fn detail_capacity(&self, height: usize) -> usize {
@@ -665,7 +734,7 @@ impl Timeline {
         let graph_rows = if self.points.is_empty() {
             0
         } else {
-            4 + 2 * self.plot_rows(height)
+            8 + 2 * self.plot_rows(height)
         };
         height.saturating_sub(4 + graph_rows + self.pin_rows(height))
     }
@@ -679,12 +748,15 @@ impl Timeline {
         let field = match self.sort.field {
             SortField::Cpu => "CPU",
             SortField::Ram => "RAM",
+            SortField::DiskRead => "DiskRead",
+            SortField::DiskWrite => "DiskWrite",
             SortField::Name => "Name",
         };
         let direction = if self.sort.ascending { '↑' } else { '↓' };
         let zoom = self.zoom.label();
+        let live = if self.live { "LIVE" } else { "PAUSED" };
         let mut lines = vec![format!(
-            "\x1b[1;36m Heatlog\x1b[0m  History · {mode} · Sort: {field} {direction} · Zoom: {zoom}"
+            "\x1b[1;36m Heatlog\x1b[0m  History · {mode} · Sort: {field} {direction} · Zoom: {zoom} · {live}"
         )];
         if height < 9 || width <= LABEL_WIDTH {
             lines.push("Enlarge the terminal to view history. q quit".into());
@@ -728,11 +800,18 @@ impl Timeline {
                 " ↑/↓ select   Enter pin   Esc cancel"
             }
             None => {
-                lines.extend(report_lines(&self.report, available, self.scroll));
+                lines.extend(report_lines(
+                    &self.report,
+                    &self.application_rows,
+                    self.by_process,
+                    available,
+                    self.scroll,
+                    width,
+                ));
                 if width >= 70 {
-                    " g time  / find app  u unpin  +/- zoom  p mode  s sort  r flip  q quit"
+                    " Space live  g time  / find  u unpin  +/- zoom  p mode  s sort  r flip  q quit"
                 } else {
-                    " g time  / find  +/- zoom  u unpin  q quit"
+                    " Space live  g time  / find  +/- zoom  u unpin  q quit"
                 }
             }
         };
@@ -755,7 +834,8 @@ impl Timeline {
     }
 
     fn history_lines(&self, width: usize, height: usize, lines: &mut Vec<String>) {
-        let ranges = self.ranges(width - LABEL_WIDTH);
+        let chart_width = width.saturating_sub(LABEL_WIDTH + 12).max(1);
+        let ranges = self.ranges(chart_width);
         let column = ranges
             .iter()
             .position(|range| range.contains(&self.selected))
@@ -766,17 +846,30 @@ impl Timeline {
                 let last = ranges.last().unwrap().end - 1;
                 (self.points[first].start_us, self.points[last].end_us)
             });
+            let chosen = &self.points[self.selected];
+            let interface = chosen
+                .net_interface
+                .as_deref()
+                .map(clean_line)
+                .unwrap_or_default();
+            let temp = chosen
+                .cpu_temp_c
+                .map_or_else(|| "—".into(), |c| format!("{c:.0}°C"));
+            let period = if self.window.is_some() {
+                " · peaks"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "       {} – {}    · gap{}",
+                "       {} – {}{period} · Temp {temp}{}",
                 clock(from, "%b %d %H:%M:%S"),
                 clock(through, "%b %d %H:%M:%S"),
-                if self.window.is_some() {
-                    " · column peaks"
+                if interface.is_empty() {
+                    String::new()
                 } else {
-                    ""
+                    format!(" · {}", interface)
                 },
             ));
-            let chosen = &self.points[self.selected];
             let rows = self.plot_rows(height);
             for (name, color, metric) in [
                 (
@@ -804,6 +897,31 @@ impl Timeline {
                         self.automatic_axis,
                     ));
                 }
+            }
+            for (name, color, metric) in [
+                (
+                    "RX",
+                    "\x1b[38;5;39m",
+                    (|p: &Point| p.net_rx_bytes_per_sec) as fn(&Point) -> Option<f64>,
+                ),
+                ("TX", "\x1b[38;5;45m", |p: &Point| p.net_tx_bytes_per_sec),
+                ("Read", "\x1b[38;5;135m", |p: &Point| {
+                    p.disk_read_bytes_per_sec
+                }),
+                ("Write", "\x1b[38;5;214m", |p: &Point| {
+                    p.disk_write_bytes_per_sec
+                }),
+            ] {
+                let values: Vec<_> = ranges
+                    .iter()
+                    .map(|range| {
+                        self.points[range.clone()]
+                            .iter()
+                            .filter_map(metric)
+                            .reduce(f64::max)
+                    })
+                    .collect();
+                lines.push(rate_chart(name, color, &values, (column, metric(chosen))));
             }
             lines.push(format!("       {}\x1b[1;36m▲\x1b[0m", " ".repeat(column)));
         }
@@ -873,7 +991,7 @@ impl Timeline {
 }
 
 fn format_value(value: Option<f64>, unit: &str) -> String {
-    value.map_or_else(|| "unknown".into(), |value| format!("{value:.2} {unit}"))
+    value.map_or_else(|| "—".into(), |value| format!("{value:.2} {unit}"))
 }
 
 fn jump_time(text: &str, selected: Option<i64>) -> crate::Result<i64> {
@@ -932,18 +1050,65 @@ fn sparkline(
     line
 }
 
-fn report_lines(report: &str, available: usize, scroll: Option<usize>) -> Vec<String> {
-    let mut lines: Vec<_> = report.lines().collect();
-    let interface = lines.iter().position(|line| line.starts_with("Interfaces"));
+fn report_lines(
+    report: &str,
+    rows: &[DetailRow],
+    by_process: bool,
+    available: usize,
+    scroll: Option<usize>,
+    width: usize,
+) -> Vec<String> {
+    let mut lines: Vec<String> = report.lines().map(str::to_owned).collect();
     let apps = lines
         .iter()
         .position(|line| line.starts_with("Applications") || line.starts_with("Processes"));
-    if let (None, Some(interface), Some(apps)) = (scroll, interface, apps) {
-        // Leave room for ranked rows if numerous interfaces fill the overview.
-        let keep_until = (interface + 1).max(available.saturating_sub(4));
-        if keep_until + 1 < apps && apps + 3 > available {
-            lines.splice(keep_until..apps, ["  … more interfaces (↓ details)"]);
+    let mut table_heading = None;
+    if let Some(apps) = apps {
+        let app_end = lines[apps + 1..]
+            .iter()
+            .position(|line| line.starts_with("Unattributed CPU"))
+            .map_or(lines.len(), |offset| apps + 1 + offset);
+        let app_table = app_table_lines(rows, by_process, width);
+        table_heading = Some(apps);
+        lines.splice(apps..app_end, app_table);
+    }
+
+    if scroll.is_none()
+        && let Some(interface) = lines.iter().position(|line| line.starts_with("Interfaces"))
+        && let Some(apps) = table_heading
+    {
+        // The charts already show CPU, RAM, disk activity and temperature.
+        // Keep the interval, CPU/RAM summary, PSI, busiest interface and
+        // ranked app rows in the small overview. Scrolling exposes every
+        // line of the full report.
+        let mut overview: Vec<String> = Vec::with_capacity(available);
+        if let Some(interval) = lines.first() {
+            overview.push(interval.clone());
         }
+        if let Some(summary) = lines.iter().find(|line| line.starts_with("CPU ")) {
+            overview.push(summary.clone());
+        }
+        if available >= 8
+            && let Some(psi) = lines.iter().find(|line| line.starts_with("Memory PSI"))
+        {
+            overview.push(psi.clone());
+        }
+        overview.push(lines[interface].clone());
+        if let Some(row) = lines[interface + 1..apps]
+            .iter()
+            .find(|line| line.starts_with("  "))
+        {
+            overview.push((*row).clone());
+        } else {
+            overview.push("  (no network interface)".to_owned());
+        }
+        overview.extend(
+            lines[apps..]
+                .iter()
+                .take(available.saturating_sub(overview.len()))
+                .cloned(),
+        );
+        lines = overview;
     }
 
     lines
@@ -951,10 +1116,14 @@ fn report_lines(report: &str, available: usize, scroll: Option<usize>) -> Vec<St
         .skip(scroll.unwrap_or_default())
         .take(available)
         .map(|line| {
-            let clean = clean_line(line);
-            if ["Interfaces", "Applications", "Processes"]
-                .iter()
-                .any(|heading| clean.starts_with(heading))
+            let clean = clean_line(&line);
+            let clean = format_metric_unknowns(&clean);
+            let clean = fit_display(&clean, width);
+            if line.starts_with("Interfaces")
+                || clean.trim_start().starts_with("CPU pp")
+                || ["Applications", "Processes"]
+                    .iter()
+                    .any(|heading| clean.starts_with(heading))
             {
                 format!("\x1b[1;36m{clean}\x1b[0m")
             } else {
@@ -964,9 +1133,347 @@ fn report_lines(report: &str, available: usize, scroll: Option<usize>) -> Vec<St
         .collect()
 }
 
+fn app_table_lines(rows: &[DetailRow], by_process: bool, width: usize) -> Vec<String> {
+    let narrow = width < 48;
+    let cpu_width = if narrow {
+        6.min(width / 5)
+    } else {
+        8.min(width)
+    };
+    let ram_width = if narrow {
+        6.min(width / 5)
+    } else {
+        10.min(width)
+    };
+    let min_name_width = if width >= 36 { 8 } else { 2 };
+    let rate_width =
+        (width.saturating_sub(cpu_width + ram_width + min_name_width + 4) / 2).clamp(4, 13);
+    let name_width = width.saturating_sub(cpu_width + ram_width + rate_width * 2 + 4);
+    let has_partial = rows
+        .iter()
+        .any(|row| row.cpu_partial || row.read_partial || row.write_partial);
+    let name_header = match (by_process, has_partial, name_width) {
+        (true, true, width) if width >= 16 => "Process *partial",
+        (false, true, width) if width >= 19 => "Application *partial",
+        (true, _, width) if width >= 7 => "Process",
+        (false, _, width) if width >= 11 => "Application",
+        (true, _, _) => "Proc",
+        _ => "App",
+    };
+    let heading = format!(
+        "{} {} {} {} {}",
+        pad_left(if cpu_width < 6 { "CPU" } else { "CPU pp" }, cpu_width),
+        pad_left("RAM", ram_width),
+        pad_right(name_header, name_width),
+        pad_left("Read", rate_width),
+        pad_left("Write", rate_width),
+    );
+    let mut result = vec![heading];
+    result.extend(rows.iter().map(|row| {
+        let cpu = row.cpu_percent_points.map_or_else(
+            || "—".into(),
+            |value| {
+                if cpu_width < 6 {
+                    format!("{value:.0}")
+                } else {
+                    format!("{value:.2}")
+                }
+            },
+        );
+        let cpu = if row.cpu_partial {
+            format!("{cpu}*")
+        } else {
+            cpu
+        };
+        let ram = format_size(row.ram_bytes, ram_width);
+        let name = fit_name(&row.name, name_width, by_process);
+        let read = format_rate_cell(row.disk_read_bytes_per_sec, row.read_partial, rate_width);
+        let write = format_rate_cell(row.disk_write_bytes_per_sec, row.write_partial, rate_width);
+        format!(
+            "{} {} {} {} {}",
+            pad_left(&cpu, cpu_width),
+            pad_left(&ram, ram_width),
+            pad_right(&name, name_width),
+            pad_left(&read, rate_width),
+            pad_left(&write, rate_width),
+        )
+    }));
+    result
+}
+
+fn format_rate_cell(rate: Option<f64>, partial: bool, width: usize) -> String {
+    let Some(rate) = rate else {
+        return "—".into();
+    };
+    let full = format!(
+        "{}{}",
+        chart::format_rate(rate),
+        if partial { "*" } else { "" }
+    );
+    if UnicodeWidthStr::width(full.as_str()) <= width {
+        return full;
+    }
+    let units = ["B/s", "K/s", "M/s", "G/s", "T/s"];
+    let mut scaled = rate.max(0.0);
+    let mut unit = 0;
+    while scaled >= 1024.0 && unit + 1 < units.len() {
+        scaled /= 1024.0;
+        unit += 1;
+    }
+    let suffix = if partial { "*" } else { "" };
+    for precision in [1, 0] {
+        let value = if precision == 1 {
+            format!("{scaled:.1}{}{}", units[unit], suffix)
+        } else {
+            format!("{scaled:.0}{}{}", units[unit], suffix)
+        };
+        if UnicodeWidthStr::width(value.as_str()) <= width {
+            return value;
+        }
+    }
+    "—".into()
+}
+
+fn format_size(bytes: i64, width: usize) -> String {
+    let mut value = bytes.max(0) as f64;
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < units.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let full = if unit == 0 {
+        format!("{value:.0} B")
+    } else {
+        format!("{value:.1} {}", units[unit])
+    };
+    if UnicodeWidthStr::width(full.as_str()) <= width {
+        return full;
+    }
+    let compact_units = ["B", "K", "M", "G", "T"];
+    for precision in [1, 0] {
+        let compact = if precision == 1 {
+            format!("{value:.1}{}", compact_units[unit])
+        } else {
+            format!("{value:.0}{}", compact_units[unit])
+        };
+        if UnicodeWidthStr::width(compact.as_str()) <= width {
+            return compact;
+        }
+    }
+    "—".into()
+}
+
+fn fit_name(name: &str, width: usize, by_process: bool) -> String {
+    if by_process && let Some(rest) = name.strip_prefix("PID ") {
+        if UnicodeWidthStr::width(name) <= width {
+            return name.to_owned();
+        }
+        let (pid, rest) = rest.split_once("  ").unwrap_or((rest, ""));
+        let mut pieces = rest.splitn(2, "  ");
+        let process_name = pieces.next().unwrap_or("");
+        let executable = pieces.next().unwrap_or("");
+        let executable = executable
+            .rsplit('/')
+            .next()
+            .filter(|part| !part.is_empty())
+            .unwrap_or(executable);
+        if process_name == executable {
+            let deduped = format!("PID {pid} {process_name}");
+            return clip_display(&deduped, width, false);
+        }
+        let shortened = format!("PID {pid} {process_name} {executable}");
+        return clip_display(&shortened, width, false);
+    }
+    let app_name = if name.starts_with('/') {
+        name.rsplit('/').next().unwrap_or(name)
+    } else {
+        name
+    };
+    if UnicodeWidthStr::width(app_name) <= width {
+        app_name.to_owned()
+    } else {
+        clip_display(app_name, width, true)
+    }
+}
+
+fn format_metric_unknowns(line: &str) -> String {
+    if line.starts_with("Disk ") {
+        return line
+            .replace("Read unknown", "Read —")
+            .replace("Write unknown", "Write —");
+    }
+    if line.starts_with("Memory PSI") {
+        return line
+            .replace("Some unknown", "Some —")
+            .replace("Full unknown", "Full —");
+    }
+    if line.starts_with("CPU temperature") {
+        return line.replace("unknown", "—");
+    }
+    if line.starts_with("CPU ") && line.contains(" RAM ") {
+        return line.replace("unknown", "—");
+    }
+    if let Some((prefix, rest)) = line.split_once("  RX ")
+        && let Some((rx, tx)) = rest.split_once("  TX ")
+    {
+        return format!(
+            "{prefix}  RX {}  TX {}",
+            if rx == "unknown" { "—" } else { rx },
+            if tx == "unknown" { "—" } else { tx },
+        );
+    }
+    line.to_owned()
+}
+
+fn pad_left(value: &str, width: usize) -> String {
+    let value = clip_display(value, width, true);
+    format!(
+        "{}{}",
+        " ".repeat(width.saturating_sub(UnicodeWidthStr::width(value.as_str()))),
+        value
+    )
+}
+
+fn pad_right(value: &str, width: usize) -> String {
+    let value = clip_display(value, width, false);
+    format!(
+        "{}{}",
+        value,
+        " ".repeat(width.saturating_sub(UnicodeWidthStr::width(value.as_str())))
+    )
+}
+
+fn fit_display(value: &str, width: usize) -> String {
+    clip_display(value, width, false)
+}
+
+fn clip_display(value: &str, width: usize, keep_tail: bool) -> String {
+    if UnicodeWidthStr::width(value) <= width {
+        return value.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let ellipsis = if width >= 2 { "…" } else { "" };
+    let budget = width.saturating_sub(UnicodeWidthStr::width(ellipsis));
+    let chars: Vec<_> = value.chars().collect();
+    let iter: Box<dyn Iterator<Item = char>> = if keep_tail {
+        Box::new(chars.into_iter().rev())
+    } else {
+        Box::new(chars.into_iter())
+    };
+    let mut selected = Vec::new();
+    let mut used = 0;
+    for ch in iter {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + char_width > budget {
+            break;
+        }
+        used += char_width;
+        selected.push(ch);
+    }
+    if keep_tail {
+        selected.reverse();
+        format!("{ellipsis}{}", selected.into_iter().collect::<String>())
+    } else {
+        format!("{}{ellipsis}", selected.into_iter().collect::<String>())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn detail_row(name: &str, read: Option<f64>, write: Option<f64>) -> DetailRow {
+        DetailRow {
+            cpu_percent_points: Some(70.0),
+            cpu_partial: false,
+            ram_bytes: 50 * 1024 * 1024,
+            name: name.to_owned(),
+            disk_read_bytes_per_sec: read,
+            disk_write_bytes_per_sec: write,
+            read_partial: false,
+            write_partial: false,
+        }
+    }
+
+    #[test]
+    fn detail_table_orders_identity_before_right_aligned_disk_columns() {
+        let rows = [detail_row("/opt/a/worker", Some(0.0), None)];
+        let table = app_table_lines(&rows, false, 80);
+        assert_eq!(table.len(), 2);
+        assert!(table[0].contains("CPU pp"));
+        assert!(table[0].contains("RAM"));
+        assert!(table[0].contains("Application"));
+        assert!(table[0].contains("Read"));
+        assert!(table[0].contains("Write"));
+        assert!(table[1].contains("worker"));
+        assert!(table[1].contains("0 B/s"));
+        assert!(table[1].ends_with('—'));
+        assert_eq!(UnicodeWidthStr::width(table[0].as_str()), 80);
+        assert_eq!(UnicodeWidthStr::width(table[1].as_str()), 80);
+    }
+
+    #[test]
+    fn process_rows_keep_pid_at_front_and_partial_markers() {
+        let mut row = detail_row(
+            "PID 482  worker  /usr/bin/worker",
+            Some(123.4 * 1024.0 * 1024.0),
+            Some(0.0),
+        );
+        row.cpu_partial = true;
+        row.read_partial = true;
+        let line = app_table_lines(&[row], true, 80).remove(1);
+        assert!(line.contains("PID 482"));
+        assert!(line.contains("worker"));
+        assert!(line.contains("123.4 MiB/s*"));
+        assert!(line.ends_with("0 B/s"));
+    }
+
+    #[test]
+    fn app_names_use_basename_and_unicode_clips_by_terminal_cells() {
+        assert_eq!(fit_name("/usr/bin/short", 40, false), "short");
+        let app = fit_name("/opt/very/long/界面-monitor-process", 12, false);
+        assert!(app.ends_with("monitor-process") || app.ends_with("process"));
+        assert!(UnicodeWidthStr::width(app.as_str()) <= 12);
+        let process = fit_name("PID 482  worker  /usr/bin/very-long-worker", 13, true);
+        assert!(process.starts_with("PID 482"));
+        assert!(UnicodeWidthStr::width(process.as_str()) <= 13);
+    }
+
+    #[test]
+    fn unknown_metrics_are_replaced_without_rewriting_names() {
+        assert_eq!(
+            format_metric_unknowns("Disk   Read unknown  Write 0 B/s"),
+            "Disk   Read —  Write 0 B/s"
+        );
+        assert_eq!(
+            format_metric_unknowns("  unknown-app  RX unknown  TX 0 B/s"),
+            "  unknown-app  RX —  TX 0 B/s"
+        );
+        assert_eq!(
+            format_metric_unknowns("CPU temperature   unknown"),
+            "CPU temperature   —"
+        );
+    }
+
+    #[test]
+    fn table_rows_fit_narrow_and_wide_unicode_terminals() {
+        let rows = [detail_row(
+            "应用程序-long-name",
+            Some(123.4 * 1024.0 * 1024.0),
+            Some(0.0),
+        )];
+        for width in [24, 40, 80, 120] {
+            for line in app_table_lines(&rows, false, width) {
+                assert!(
+                    UnicodeWidthStr::width(line.as_str()) <= width,
+                    "{width}: {line}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn jump_uses_the_selected_local_day_for_a_time_without_date() {
@@ -1044,14 +1551,109 @@ mod tests {
                 .map(|index| format!("  iface{index}\n"))
                 .collect::<String>()
         );
-        let overview = report_lines(&report, 10, None).join("\n");
+        let rows = [detail_row("cargo", Some(0.0), Some(0.0))];
+        let overview = report_lines(&report, &rows, false, 10, None, 80).join("\n");
         assert!(overview.contains("iface0"));
         assert!(overview.contains("cargo"));
-        assert!(overview.contains("more interfaces"));
+        assert!(!overview.contains("iface11"));
         assert!(
-            report_lines(&report, 10, Some(10))
+            report_lines(&report, &rows, false, 10, Some(10), 80)
                 .join("\n")
                 .contains("iface11")
         );
+    }
+
+    #[test]
+    fn compact_rate_rows_keep_selected_reading_within_terminal_width() {
+        let graph = rate_chart("Write", "", &[Some(512.0), Some(2048.0)], (1, Some(2048.0)));
+        assert!(graph.contains("2.0 KiB/s"));
+        assert!(graph.starts_with("Write  "));
+    }
+
+    #[test]
+    fn application_overview_keeps_basename_visible() {
+        assert_eq!(
+            fit_name("/very/long/prefix/bin/worker", 50, false),
+            "worker"
+        );
+        let row = detail_row("/very/long/prefix/bin/worker", Some(1024.0), Some(0.0));
+        let rendered = app_table_lines(&[row], false, 50).remove(1);
+        assert!(rendered.contains("worker"));
+        assert!(UnicodeWidthStr::width(rendered.as_str()) <= 50);
+    }
+
+    #[test]
+    fn realistic_80_column_overview_keeps_summary_interface_and_two_apps() {
+        let report = concat!(
+            "Interval (2026-12-13 12:00:00, 2026-12-13 12:00:05] local\n",
+            "CPU 75.00%  RAM 1024.0 / 8192.0 MiB  Coverage: sampled\n",
+            "Disk   Read 12.3 MiB/s  Write 1.2 MiB/s\n",
+            "Memory PSI   Some 0.12%  Full 0.00%\n",
+            "CPU temperature   55.0 °C\n",
+            "Interfaces\n",
+            "  eth0  RX 12.3 MiB/s  TX 2.0 MiB/s\n",
+            "  wlan0  RX 1.0 KiB/s  TX 1.0 KiB/s\n",
+            "Applications (CPU in machine-wide percentage points, RSS at interval end)\n",
+            "  70.00 pp      50.00 MiB  Read 12.34 KiB/s  Write 1.0 B/s  /opt/bin/worker-one\n",
+            "  20.00 pp      25.00 MiB  Read 1.0 KiB/s  Write 2.0 B/s  /opt/bin/worker-two\n",
+            "  10.00 pp      10.00 MiB  Read 0 B/s  Write 0 B/s  /opt/bin/worker-three\n",
+            "Unattributed CPU: 0.00 pp\n",
+        );
+        let rows = [
+            detail_row("/opt/bin/worker-one", Some(12.34 * 1024.0), Some(1.0)),
+            detail_row("/opt/bin/worker-two", Some(1024.0), Some(2.0)),
+            detail_row("/opt/bin/worker-three", Some(0.0), Some(0.0)),
+        ];
+        let overview = report_lines(report, &rows, false, 8, None, 80).join("\n");
+        assert!(overview.contains("Interval (2026-12-13"));
+        assert!(overview.contains("CPU 75.00%"));
+        assert!(overview.contains("Memory PSI"));
+        assert!(overview.contains("eth0"));
+        assert!(!overview.contains("wlan0"));
+        assert!(overview.contains("worker-one"));
+        assert!(overview.contains("worker-two"));
+        assert!(!overview.contains("worker-three"));
+
+        let full = report_lines(report, &rows, false, 8, Some(0), 80).join("\n");
+        assert!(full.starts_with("Interval (2026-12-13"));
+        assert!(full.contains("Disk   Read"));
+    }
+
+    #[test]
+    fn footer_at_80_columns_keeps_quit_visible() {
+        let timeline = Timeline {
+            points: Vec::new(),
+            selected: 0,
+            page_size: 61,
+            window: None,
+            latest_end: None,
+            live: false,
+            zoom: Zoom::Samples,
+            automatic_axis: true,
+            by_process: false,
+            sort: SortOrder {
+                field: SortField::Cpu,
+                ascending: false,
+            },
+            report: String::new(),
+            application_rows: Vec::new(),
+            scroll: None,
+            overlay: None,
+            notice: String::new(),
+            pin: None,
+        };
+        let lines = timeline.lines((80, 24));
+        let footer = lines.last().unwrap();
+        assert!(footer.contains("q quit"));
+        let mut chars = footer.chars();
+        let mut width = 0;
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                while chars.next().is_some_and(|ch| ch != 'm') {}
+            } else {
+                width += 1;
+            }
+        }
+        assert!(width <= 80);
     }
 }

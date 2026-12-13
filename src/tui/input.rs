@@ -10,6 +10,7 @@ pub(super) enum Key {
     DetailsDown,
     Processes,
     SortField,
+    Live,
     ReverseSort,
     Overview,
     Quit,
@@ -94,6 +95,7 @@ impl Input {
             b'+' | b'=' => Some(Key::ZoomIn),
             b'-' => Some(Key::ZoomOut),
             b'a' => Some(Key::Axis),
+            b' ' => Some(Key::Live),
             _ => None,
         }
     }
@@ -189,5 +191,12 @@ mod tests {
         assert_eq!(input.decode(0x1b, true), None);
         assert_eq!(input.idle(), Some(Key::Cancel));
         assert_eq!(input.decode(3, true), Some(Key::Quit));
+    }
+
+    #[test]
+    fn space_toggles_live_outside_prompts_and_is_text_inside_prompts() {
+        let mut input = Input::default();
+        assert_eq!(input.decode(b' ', false), Some(Key::Live));
+        assert_eq!(input.decode(b' ', true), Some(Key::Text(' ')));
     }
 }

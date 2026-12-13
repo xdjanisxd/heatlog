@@ -40,11 +40,11 @@ The collector establishes counter baselines on its first read. A restart, suspen
 
 ## Terminal interface
 
-The initial screen shows CPU/RAM history, applications in the selected interval, and interface rates. Use the left/right arrow keys to change the interval and Page Up/Page Down to change pages. The up/down arrow keys scroll through details. Press `p` to switch between application and process views, End to load the latest records, and `q` to quit.
+The TUI opens paused on the newest record available when it starts. New samples do not move the selected interval until you press Space to jump to the newest record and follow new samples live. Press Space again to pause; changing time with the arrow keys or page keys also pauses. The header shows the current mode. The initial screen shows CPU/RAM history, network RX/TX rates, disk read/write rates, and the selected temperature (or `—` if no sensor is available), alongside applications in the selected interval. The compact network and disk charts fit on one row each. Network charts use the busiest non-loopback interface for each reading; its name appears beside the timestamp and may change between readings. Use the left/right arrow keys to change the interval and Page Up/Page Down to change pages. The up/down arrow keys scroll through details. Press `p` to switch between application and process views, End to load the latest records, and `q` to quit.
 
 CPU and RAM charts are scaled independently to the visible range. Their headers show the selected reading and axis limits. Press `a` to switch between automatic scaling and a fixed 0–100% axis. On short terminals, charts fit on a single line.
 
-Application and process lists are initially sorted by CPU usage in descending order. Press `s` to cycle through CPU, RAM, and name. CPU and RAM sort from highest to lowest by default, and names sort from A to Z. Press `r` to reverse the order. The `Sort` field in the header shows the selected criterion and direction.
+Application and process lists are initially sorted by CPU usage in descending order. Press `s` to cycle through CPU, RAM, disk read, disk write, and name. Numeric fields sort from highest to lowest by default, and names sort from A to Z. Press `r` to reverse the order. The `Sort` field in the header shows the selected criterion and direction. A disk rate shown as `—` is unavailable; `0 B/s` means the counter was read and reported no I/O. Per-process disk I/O depends on readable `/proc/<pid>/io` counters; the service account may not be allowed to read every process, so some rows can show unavailable disk measurements.
 
 - Press `g` to go to a time. `14:30` uses the local date of the selected record. Specify another date with `2026-12-09 14:30`, or use RFC 3339 format to provide an explicit time zone. If no interval covers the entered time, the nearest record opens.
 - Press `/` to search application names in the selected interval. An empty search lists all applications. Press `Enter` to show the results, use the up/down arrow keys to select one, then press `Enter` to pin it. The pinned application's CPU and RAM history appears on the timeline, with the selected column highlighted in yellow. The selected reading and chart scale appear below the chart. Press `u` to unpin it.
@@ -59,7 +59,10 @@ To try Heatlog with a separate data directory, set the same `HEATLOG_DATA_DIR` v
 ```sh
 cargo test --locked
 HEATLOG_BIN=target/release/heatlog python3 tests/acceptance.py
+HEATLOG_BIN=target/debug/heatlog python3 tests/tui_smoke.py
 python3 scripts/measure.py target/release/heatlog
 ```
+
+The TUI smoke check starts a real collector and the TUI in a private temporary data directory through a pseudo-terminal. It needs about 20 seconds and does not read or modify installed history.
 
 The last command runs a 30-minute measurement in a temporary directory. It reports CPU cost relative to one core, peak RSS, process count, scan duration, missed intervals, and estimated disk usage over seven days. [Validation and measurement results](docs/validation.md)

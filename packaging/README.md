@@ -19,13 +19,18 @@ The service has no Linux capabilities. This keeps privileges narrow, but means
 process visibility depends on the host's procfs mount and security policy.
 With `hidepid` or restrictive LSM policy, some process details may be absent;
 the collector should report partial samples where its implementation detects
-unreadable procfs entries. The unit uses systemd filesystem and kernel
+unreadable procfs entries. Per-process disk I/O additionally depends on access
+to `/proc/<pid>/io`; the service account may be unable to read counters for
+some processes, so those disk measurements can be unavailable. The unit uses systemd filesystem and kernel
 hardening, and grants writes only to `/var/lib/heatlog`.
 
 Inspect service status with `systemctl status heatlog` and logs with
 `journalctl -u heatlog`. Remove the service with `systemctl disable --now
 heatlog`; package removal is intentionally left to the administrator so the
 recorded history is not deleted implicitly.
+
+After installing an updated binary over an active service, restart the
+collector with `sudo systemctl restart heatlog` to run the new version.
 
 ## Validation evidence
 

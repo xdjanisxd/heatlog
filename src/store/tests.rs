@@ -65,6 +65,8 @@ fn proc(
         exe: exe.map(str::to_owned),
         exe_id: id,
         cpu_ticks: ticks,
+        disk_read_bytes: None,
+        disk_write_bytes: None,
         rss,
     }
 }
@@ -81,6 +83,7 @@ fn frame_metrics_round_trip_and_legacy_detail() {
     let mut writer = Writer::new(d.path(), 2 * S).unwrap();
     let mut s = sample(S, 2 * S, vec![]);
     s.metrics = Metrics {
+        cpu_temp_milli_c: Some(48_250),
         disk_read_bytes: Some(4096),
         disk_write_bytes: None,
         memory_some_us: Some(125_000),
@@ -89,7 +92,7 @@ fn frame_metrics_round_trip_and_legacy_detail() {
     put(&mut writer, s);
     let report = detail(d.path(), 2 * S, false).unwrap().text;
     assert!(
-        report.contains("Disk   Read 4096.0 B/s  Write unknown"),
+        report.contains("Disk   Read 4.00 KiB/s  Write unknown"),
         "{report}"
     );
     assert!(
@@ -112,6 +115,69 @@ fn frame_metrics_round_trip_and_legacy_detail() {
         report.contains("Disk   Read unknown  Write unknown"),
         "{report}"
     );
+}
+
+#[test]
+fn additive_migration_adds_new_columns_and_preserves_old_rows() {
+    let d = Scratch::new();
+    let path = dbpath(d.path(), "1970-01-01");
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE frames(id INTEGER PRIMARY KEY,start_us INTEGER NOT NULL,end_us INTEGER NOT NULL,reason TEXT,epoch INTEGER,elapsed_us INTEGER,total_ticks INTEGER,busy_ticks INTEGER,ram_used INTEGER,ram_total INTEGER,partial INTEGER,scan_us INTEGER,process_count INTEGER);
+         CREATE TABLE processes(id INTEGER PRIMARY KEY,boot TEXT NOT NULL,pid INTEGER NOT NULL,start_ticks INTEGER NOT NULL,name TEXT NOT NULL,exe TEXT NOT NULL,file_id TEXT NOT NULL,UNIQUE(boot,pid,start_ticks,name,exe,file_id));
+         CREATE TABLE changes(epoch INTEGER NOT NULL,proc INTEGER NOT NULL,frame INTEGER NOT NULL,cpu INTEGER,rss INTEGER,PRIMARY KEY(epoch,proc,frame)) WITHOUT ROWID;
+         CREATE TABLE interfaces(frame INTEGER NOT NULL,name TEXT NOT NULL,rx INTEGER,tx INTEGER,PRIMARY KEY(frame,name)) WITHOUT ROWID;
+         CREATE TABLE frame_metrics(frame INTEGER PRIMARY KEY,disk_read_bytes INTEGER,disk_write_bytes INTEGER,memory_some_us INTEGER,memory_full_us INTEGER) WITHOUT ROWID;
+         INSERT INTO frames(id,start_us,end_us) VALUES(1,0,1000000);
+         INSERT INTO frame_metrics(frame,disk_read_bytes) VALUES(1,123);",
+    )
+    .unwrap();
+    drop(c);
+
+    let mut writer = Writer::new(d.path(), 2 * S).unwrap();
+    let mut s = sample(S, 2 * S, vec![]);
+    s.metrics.cpu_temp_milli_c = Some(51_000);
+    put(&mut writer, s);
+    let c = Connection::open(path).unwrap();
+    let rows: (Option<i64>, Option<i64>) = c
+        .query_row(
+            "SELECT (SELECT cpu_temp_milli_c FROM frame_metrics WHERE frame=1),(SELECT disk_read_bytes FROM frame_metrics WHERE frame=1)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(rows, (None, Some(123)));
+    let migrated: Option<i64> = c
+        .query_row(
+            "SELECT cpu_temp_milli_c FROM frame_metrics WHERE frame=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(migrated, Some(51_000));
+}
+
+#[test]
+fn process_disk_deltas_are_saved_only_when_the_process_changes() {
+    let d = Scratch::new();
+    let mut writer = Writer::new(d.path(), S).unwrap();
+    let mut p = proc(11, Some(1), 100, "reader", Some("/reader"), Some((1, 11)));
+    p.disk_read_bytes = Some(4096);
+    p.disk_write_bytes = Some(8);
+    put(&mut writer, sample(S, 2 * S, vec![p.clone()]));
+    put(&mut writer, sample(2 * S, 3 * S, vec![p.clone()]));
+    p.disk_read_bytes = Some(8192);
+    put(&mut writer, sample(3 * S, 4 * S, vec![p]));
+
+    let c = Connection::open(dbpath(d.path(), "1970-01-01")).unwrap();
+    let conn = c
+        .prepare("SELECT disk_read_bytes,disk_write_bytes FROM changes ORDER BY frame")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(std::result::Result::unwrap)
+        .collect::<Vec<_>>();
+    assert_eq!(conn, vec![(Some(4096), Some(8)), (Some(8192), Some(8))]);
 }
 
 #[test]
@@ -348,6 +414,90 @@ fn detail_sorts_applications_and_processes_by_name_cpu_and_ram() {
         let [first, second, third] = expected.map(|index| positions[index]);
         assert!(first < second && second < third, "{report}");
     }
+}
+
+#[test]
+fn detail_reports_process_and_aggregated_application_disk_rates_and_sorts() {
+    let d = Scratch::new();
+    let start = 1_700_000_000 * S;
+    let end = start + S;
+    let mut a = proc(1, Some(1), 100, "one", Some("/apps/tool"), Some((1, 8)));
+    a.disk_read_bytes = Some(2048);
+    a.disk_write_bytes = Some(1024);
+    let mut b = proc(2, Some(1), 100, "two", Some("/apps/tool"), Some((1, 8)));
+    b.disk_read_bytes = Some(2048);
+    let mut c = proc(
+        3,
+        Some(1),
+        100,
+        "unknown",
+        Some("/apps/other"),
+        Some((1, 9)),
+    );
+    c.disk_read_bytes = Some(0);
+    c.disk_write_bytes = Some(0);
+    let mut w = Writer::new(d.path(), start).unwrap();
+    put(&mut w, sample(start, end, vec![a, b, c]));
+
+    let app_report = detail(d.path(), end, false).unwrap().text;
+    assert!(app_report.contains("Read 4.00 KiB/s"), "{app_report}");
+    assert!(
+        app_report.contains("Write 1.00 KiB/s partial"),
+        "{app_report}"
+    );
+    let process_report = detail(d.path(), end, true).unwrap().text;
+    assert!(
+        process_report.contains("Read 2.00 KiB/s"),
+        "{process_report}"
+    );
+    assert!(process_report.contains("Write unknown"), "{process_report}");
+
+    let structured = detail_with_options(
+        d.path(),
+        end,
+        ReportOptions {
+            by_process: false,
+            sort: None,
+        },
+    )
+    .unwrap();
+    let tool = structured
+        .rows
+        .iter()
+        .find(|row| row.name == "/apps/tool")
+        .unwrap();
+    assert_eq!(tool.cpu_percent_points, Some(2.0));
+    assert!(!tool.cpu_partial);
+    assert_eq!(tool.ram_bytes, 200);
+    assert_eq!(tool.disk_read_bytes_per_sec, Some(4096.0));
+    assert_eq!(tool.disk_write_bytes_per_sec, Some(1024.0));
+    assert!(!tool.read_partial);
+    assert!(tool.write_partial);
+    let other = structured
+        .rows
+        .iter()
+        .find(|row| row.name == "/apps/other")
+        .unwrap();
+    assert_eq!(other.disk_read_bytes_per_sec, Some(0.0));
+    assert_eq!(other.disk_write_bytes_per_sec, Some(0.0));
+
+    let sorted = detail_with_options(
+        d.path(),
+        end,
+        ReportOptions {
+            by_process: false,
+            sort: Some(SortOrder {
+                field: SortField::DiskRead,
+                ascending: false,
+            }),
+        },
+    )
+    .unwrap()
+    .text;
+    assert!(
+        sorted.find("/apps/tool").unwrap() < sorted.find("/apps/other").unwrap(),
+        "{sorted}"
+    );
 }
 
 #[test]

@@ -19,6 +19,7 @@ pub struct Sample {
 
 #[derive(Debug, Clone, Default)]
 pub struct Metrics {
+    pub cpu_temp_milli_c: Option<i64>,
     pub disk_read_bytes: Option<i64>,
     pub disk_write_bytes: Option<i64>,
     pub memory_some_us: Option<i64>,
@@ -33,7 +34,9 @@ pub struct Process {
     pub exe: Option<String>, // executable path, comm fallback when unavailable
     pub exe_id: Option<(u64, u64)>, // executable device and inode
     pub cpu_ticks: Option<i64>, // delta, None when no comparable counter
-    pub rss: i64,            // bytes at interval end
+    pub disk_read_bytes: Option<i64>, // per-process byte delta
+    pub disk_write_bytes: Option<i64>,
+    pub rss: i64, // bytes at interval end
 }
 
 #[derive(Debug, Clone)]

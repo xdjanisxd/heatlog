@@ -1,12 +1,12 @@
 use crate::model::{Interface, Metrics, Process, Reading, Sample};
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const SUSPEND_TOLERANCE_US: i64 = 20_000;
@@ -18,6 +18,8 @@ pub struct Collector {
     ticks_per_second: i64,
     page_size: i64,
     restricted_proc: bool,
+    temperature: TemperatureSensor,
+    io_denied: HashSet<(i64, i64)>,
     previous: Option<Baseline>,
 }
 
@@ -87,6 +89,7 @@ struct CpuCounters([u64; 8]);
 struct ProcessCounters {
     start_ticks: i64,
     ticks: u64,
+    io: Option<IoCounters>,
 }
 
 struct ProcessScan {
@@ -96,6 +99,130 @@ struct ProcessScan {
     exe_id: Option<(u64, u64)>,
     counters: ProcessCounters,
     rss: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IoCounters {
+    read_bytes: u64,
+    write_bytes: u64,
+}
+
+struct TemperatureSensor {
+    path: Option<PathBuf>,
+    scans_until_retry: u8,
+    buffer: String,
+}
+
+impl TemperatureSensor {
+    fn new() -> Self {
+        Self {
+            path: None,
+            scans_until_retry: 0,
+            buffer: String::with_capacity(32),
+        }
+    }
+
+    fn read_milli_c(&mut self) -> Option<i64> {
+        if let Some(path) = self.path.as_ref() {
+            self.buffer.clear();
+            if fs::File::open(path)
+                .and_then(|mut file| file.read_to_string(&mut self.buffer))
+                .is_ok()
+                && let Some(temp) = parse_temperature(&self.buffer)
+            {
+                return Some(temp);
+            }
+            self.path = None;
+            self.scans_until_retry = 59;
+            return None;
+        }
+        if self.scans_until_retry > 0 {
+            self.scans_until_retry -= 1;
+            return None;
+        }
+        self.path = find_temperature_path();
+        self.scans_until_retry = 59;
+        let path = self.path.as_ref()?;
+        self.buffer.clear();
+        fs::File::open(path)
+            .and_then(|mut file| file.read_to_string(&mut self.buffer))
+            .ok()?;
+        parse_temperature(&self.buffer)
+    }
+}
+
+fn parse_temperature(text: &str) -> Option<i64> {
+    let value = text.trim().parse::<i64>().ok()?;
+    (-40_000..=200_000).contains(&value).then_some(value)
+}
+
+fn find_temperature_path() -> Option<PathBuf> {
+    let mut hwmon_candidates = Vec::new();
+    if let Ok(devices) = fs::read_dir("/sys/class/hwmon") {
+        for device in devices.flatten() {
+            let driver = fs::read_to_string(device.path().join("name")).unwrap_or_default();
+            let driver = driver.trim().to_ascii_lowercase();
+            let cpu_driver = ["k10temp", "coretemp", "zenpower", "cpu_thermal"]
+                .iter()
+                .any(|name| driver == *name);
+            if let Ok(files) = fs::read_dir(device.path()) {
+                for file in files.flatten() {
+                    let name = file.file_name();
+                    let name = name.to_string_lossy();
+                    if !name.starts_with("temp") || !name.ends_with("_input") {
+                        continue;
+                    }
+                    let label_path = file.path().with_file_name(
+                        name.strip_suffix("_input")
+                            .map(|prefix| format!("{prefix}_label"))
+                            .unwrap_or_default(),
+                    );
+                    let label = fs::read_to_string(label_path).unwrap_or_default();
+                    let label = label.trim().to_ascii_lowercase();
+                    let priority = if label.contains("tctl") || label.contains("tdie") {
+                        Some(0)
+                    } else if label.contains("package") {
+                        Some(1)
+                    } else if label.contains("cpu") {
+                        Some(2)
+                    } else if label.contains("core") || label.contains("ccd") {
+                        Some(3)
+                    } else if label.is_empty() && cpu_driver {
+                        Some(4)
+                    } else {
+                        None
+                    };
+                    if let Some(priority) = priority {
+                        hwmon_candidates.push((priority, file.path()));
+                    }
+                }
+            }
+        }
+    }
+    hwmon_candidates.sort();
+    if let Some((_, path)) = hwmon_candidates.into_iter().next() {
+        return Some(path);
+    }
+
+    let mut cpu_zones = Vec::new();
+    if let Ok(zones) = fs::read_dir("/sys/class/thermal") {
+        for zone in zones.flatten() {
+            if !zone
+                .file_name()
+                .to_string_lossy()
+                .starts_with("thermal_zone")
+            {
+                continue;
+            }
+            let kind = fs::read_to_string(zone.path().join("type")).unwrap_or_default();
+            let kind = kind.trim().to_ascii_lowercase();
+            if kind.contains("cpu") || kind.contains("x86_pkg_temp") {
+                cpu_zones.push(zone.path().join("temp"));
+            }
+        }
+    }
+    cpu_zones.sort();
+    cpu_zones.into_iter().next()
 }
 
 #[derive(Debug)]
@@ -119,6 +246,8 @@ impl Collector {
             page_size: sysconf(libc::_SC_PAGESIZE)?,
             restricted_proc: fs::read_to_string("/proc/self/mountinfo")
                 .is_ok_and(|text| restricted_proc(&text)),
+            temperature: TemperatureSensor::new(),
+            io_denied: HashSet::new(),
             previous: None,
         })
     }
@@ -139,7 +268,8 @@ impl Collector {
                 HashMap::new()
             }
         };
-        let processes = read_processes(self.page_size, &mut partial);
+        let cpu_temp_milli_c = self.temperature.read_milli_c();
+        let processes = read_processes(self.page_size, &mut partial, &mut self.io_denied);
         let disk = read_disk_counters();
         let memory_psi = read_memory_psi();
         let scan_us = clock_us(libc::CLOCK_MONOTONIC)? - stamp.monotonic_us;
@@ -155,6 +285,12 @@ impl Collector {
             disk,
             memory_psi,
         };
+        self.io_denied.retain(|(pid, start_ticks)| {
+            baseline
+                .processes
+                .get(pid)
+                .is_some_and(|process| process.start_ticks == *start_ticks)
+        });
         let reading = if let Some(previous) = self.previous.as_ref() {
             let interval = stamp
                 .discontinuity(previous.stamp)
@@ -172,6 +308,31 @@ impl Collector {
                                 end_ticks,
                             );
                             partial |= cpu_ticks.is_none();
+                            let old = previous
+                                .processes
+                                .get(&process.pid)
+                                .filter(|old| old.start_ticks == process.counters.start_ticks);
+                            let (disk_read_bytes, disk_write_bytes) =
+                                process.counters.io.map_or((None, None), |io| {
+                                    (
+                                        process_io_delta(
+                                            io.read_bytes,
+                                            process.counters.start_ticks,
+                                            old,
+                                            start_ticks,
+                                            end_ticks,
+                                            true,
+                                        ),
+                                        process_io_delta(
+                                            io.write_bytes,
+                                            process.counters.start_ticks,
+                                            old,
+                                            start_ticks,
+                                            end_ticks,
+                                            false,
+                                        ),
+                                    )
+                                });
                             Process {
                                 pid: process.pid,
                                 start_ticks: process.counters.start_ticks,
@@ -179,6 +340,8 @@ impl Collector {
                                 exe: process.exe,
                                 exe_id: process.exe_id,
                                 cpu_ticks,
+                                disk_read_bytes,
+                                disk_write_bytes,
                                 rss: process.rss,
                             }
                         })
@@ -207,6 +370,7 @@ impl Collector {
                         })
                         .collect();
                     let metrics = Metrics {
+                        cpu_temp_milli_c,
                         disk_read_bytes: disk_delta(
                             baseline.disk.as_ref(),
                             previous.disk.as_ref(),
@@ -345,6 +509,31 @@ fn invalid(message: &'static str) -> io::Error {
 
 fn counter_delta(new: u64, old: u64) -> Option<i64> {
     i64::try_from(new.checked_sub(old)?).ok()
+}
+
+fn process_io_delta(
+    current: u64,
+    start_ticks: i64,
+    previous: Option<&ProcessCounters>,
+    interval_start: i64,
+    interval_end: i64,
+    read: bool,
+) -> Option<i64> {
+    if let Some(old) = previous {
+        let old_io = old.io?;
+        counter_delta(
+            current,
+            if read {
+                old_io.read_bytes
+            } else {
+                old_io.write_bytes
+            },
+        )
+    } else if start_ticks > interval_start && start_ticks < interval_end {
+        i64::try_from(current).ok()
+    } else {
+        None
+    }
 }
 
 fn read_disk_counters() -> Option<HashMap<String, DiskCounters>> {
@@ -503,7 +692,11 @@ fn restricted_proc(mountinfo: &str) -> bool {
     })
 }
 
-fn read_processes(page_size: i64, partial: &mut bool) -> Vec<ProcessScan> {
+fn read_processes(
+    page_size: i64,
+    partial: &mut bool,
+    io_denied: &mut HashSet<(i64, i64)>,
+) -> Vec<ProcessScan> {
     let mut processes = Vec::new();
     let entries = match fs::read_dir("/proc") {
         Ok(entries) => entries,
@@ -513,6 +706,7 @@ fn read_processes(page_size: i64, partial: &mut bool) -> Vec<ProcessScan> {
         }
     };
     let mut stat = Vec::with_capacity(512);
+    let mut io_buffer = Vec::with_capacity(128);
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -528,7 +722,15 @@ fn read_processes(page_size: i64, partial: &mut bool) -> Vec<ProcessScan> {
         else {
             continue;
         };
-        match read_process(&entry.path(), pid, page_size, &mut stat, partial) {
+        match read_process(
+            &entry.path(),
+            pid,
+            page_size,
+            &mut stat,
+            &mut io_buffer,
+            partial,
+            io_denied,
+        ) {
             Ok(process) => processes.push(process),
             Err(error) => *partial |= !exited(&error),
         }
@@ -541,7 +743,9 @@ fn read_process(
     pid: i64,
     page_size: i64,
     stat: &mut Vec<u8>,
+    io_buffer: &mut Vec<u8>,
     partial: &mut bool,
+    io_denied: &mut HashSet<(i64, i64)>,
 ) -> io::Result<ProcessScan> {
     // A directory descriptor keeps stat and exe tied to the same PID instance.
     let directory = OpenOptions::new()
@@ -551,8 +755,29 @@ fn read_process(
     stat.clear();
     open_proc_file(&directory, c"stat", libc::O_RDONLY)?.read_to_end(stat)?;
     let text = String::from_utf8_lossy(stat);
-    let (name, counters, rss) =
+    let (name, mut counters, rss) =
         parse_process(&text, page_size).ok_or_else(|| invalid("invalid /proc/PID/stat"))?;
+    let name = name.to_owned();
+
+    let key = (pid, counters.start_ticks);
+    if !io_denied.contains(&key) {
+        io_buffer.clear();
+        match open_proc_file(&directory, c"io", libc::O_RDONLY)
+            .and_then(|mut file| file.read_to_end(io_buffer))
+        {
+            Ok(_) => match parse_io_counters(std::str::from_utf8(io_buffer).unwrap_or_default()) {
+                Some(io) => counters.io = Some(io),
+                None => *partial = true,
+            },
+            Err(error) => {
+                if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) {
+                    io_denied.insert(key);
+                } else {
+                    *partial |= !exited(&error);
+                }
+            }
+        }
+    }
 
     let (exe, exe_id) = match read_executable(&directory) {
         Ok((path, identity)) => (Some(path), Some(identity)),
@@ -564,7 +789,7 @@ fn read_process(
     };
     Ok(ProcessScan {
         pid,
-        name: name.to_owned(),
+        name,
         exe,
         exe_id,
         counters,
@@ -618,9 +843,27 @@ fn parse_process(text: &str, page_size: i64) -> Option<(&str, ProcessCounters, i
         ProcessCounters {
             start_ticks,
             ticks: user.checked_add(system)?,
+            io: None,
         },
         rss,
     ))
+}
+
+fn parse_io_counters(text: &str) -> Option<IoCounters> {
+    let mut read_bytes = None;
+    let mut write_bytes = None;
+    for line in text.lines() {
+        let (name, value) = line.split_once(':')?;
+        match name {
+            "read_bytes" => read_bytes = value.trim().parse().ok(),
+            "write_bytes" => write_bytes = value.trim().parse().ok(),
+            _ => {}
+        }
+    }
+    Some(IoCounters {
+        read_bytes: read_bytes?,
+        write_bytes: write_bytes?,
+    })
 }
 
 #[cfg(test)]
@@ -652,6 +895,49 @@ mod tests {
         assert_eq!(counters.start_ticks, 1500);
         assert_eq!(rss, 73_728);
         assert!(parse_process("1 (truncated) S 1", 4096).is_none());
+    }
+
+    #[test]
+    fn process_io_uses_byte_counters_and_handles_missing_or_reset_values() {
+        let parsed = parse_io_counters(
+            "rchar: 10\nwchar: 20\nsyscr: 1\nsyscw: 2\nread_bytes: 300\nwrite_bytes: 700\ncancelled_write_bytes: 0\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.read_bytes, 300);
+        assert_eq!(parsed.write_bytes, 700);
+        assert!(parse_io_counters("read_bytes: 2\n").is_none());
+
+        let old = ProcessCounters {
+            start_ticks: 50,
+            ticks: 10,
+            io: Some(IoCounters {
+                read_bytes: 100,
+                write_bytes: 400,
+            }),
+        };
+        assert_eq!(
+            process_io_delta(175, 50, Some(&old), 1, 100, true),
+            Some(75)
+        );
+        assert_eq!(process_io_delta(350, 50, Some(&old), 1, 100, false), None);
+        assert_eq!(process_io_delta(75, 50, Some(&old), 1, 100, true), None);
+        assert_eq!(process_io_delta(50, 1, None, 1, 100, true), None);
+        assert_eq!(process_io_delta(50, 50, None, 49, 51, true), Some(50));
+
+        let no_old_io = ProcessCounters { io: None, ..old };
+        assert_eq!(
+            process_io_delta(175, 50, Some(&no_old_io), 1, 100, true),
+            None
+        );
+    }
+
+    #[test]
+    fn cpu_temperature_parser_accepts_millidegrees_only() {
+        assert_eq!(parse_temperature("42000\n"), Some(42_000));
+        assert_eq!(parse_temperature("-5000"), Some(-5_000));
+        assert_eq!(parse_temperature("250"), Some(250));
+        assert_eq!(parse_temperature("201000"), None);
+        assert_eq!(parse_temperature("not a temperature"), None);
     }
 
     #[test]
@@ -725,14 +1011,17 @@ mod tests {
         let old = ProcessCounters {
             start_ticks: 50,
             ticks: 400,
+            io: None,
         };
         let running = ProcessCounters {
             start_ticks: 50,
             ticks: 450,
+            io: None,
         };
         let replacement = ProcessCounters {
             start_ticks: 150,
             ticks: 3,
+            io: None,
         };
         assert_eq!(running.delta(Some(&old), 100, 200), Some(50));
         assert_eq!(replacement.delta(Some(&old), 100, 200), Some(3));
@@ -741,6 +1030,7 @@ mod tests {
             let process = ProcessCounters {
                 start_ticks,
                 ticks: 3,
+                io: None,
             };
             assert_eq!(process.delta(None, 100, 200), None);
         }
