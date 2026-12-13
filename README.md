@@ -1,10 +1,10 @@
 # Heatlog
 
-Heatlog, Linux'ta geçmişteki bir CPU tepesine hangi uygulamaların katkıda bulunduğunu gösterir. Sistem, süreç ve ağ sayaçlarını tek bir toplayıcı beş saniyede bir okur. Sorgular ve terminal arayüzü kaydedilmiş geçmişi kullanır.
+Heatlog shows which applications contributed to a historical CPU peak on Linux. A single collector reads system, process, and network counters every five seconds. Queries and the terminal interface use the recorded history.
 
-## Kurulum
+## Installation
 
-Rust/Cargo, bir C bağlayıcısı, `pkg-config` ve SQLite geliştirme dosyaları gerekir. SQLite 3.35 ve üzeri desteklenir. Debian'da geliştirme paketi `libsqlite3-dev` adını taşır.
+You need Rust/Cargo, a C compiler, `pkg-config`, and the SQLite development files. SQLite 3.35 or later is supported. On Debian, the development package is named `libsqlite3-dev`.
 
 ```sh
 cargo build --release --locked
@@ -12,9 +12,9 @@ sudo scripts/install.sh
 sudo usermod -aG heatlog-readers "$USER"
 ```
 
-Grup üyeliği bir sonraki oturumda etkinleşir. Kurulum, sistem açılışında başlayan `heatlog.service` birimini ve `/var/lib/heatlog` veri dizinini oluşturur. Servis durumu için `systemctl status heatlog`, günlükler için `journalctl -u heatlog` kullanılabilir. [Servis hesabı ve erişim izinleri](packaging/README.md)
+Group membership takes effect at your next login. The installer creates the `heatlog.service` unit, which starts at boot, and the `/var/lib/heatlog` data directory. Check service status with `systemctl status heatlog` and logs with `journalctl -u heatlog`. [Service account and access permissions](packaging/README.md)
 
-## Geçmişte bir CPU tepesini inceleme
+## Inspect a historical CPU peak
 
 ```sh
 heatlog peaks --since yesterday --limit 10
@@ -23,38 +23,38 @@ heatlog at "2026-12-09 14:32:10" --by process
 heatlog tui
 ```
 
-`peaks` en yüksek ortalama CPU kullanımına sahip aralıkları sıralar. Çıktıdaki bitiş zamanını kesirli saniyelerle birlikte `at` komutuna verebilirsiniz. Aralık başlangıcı hariç, bitişi dahildir. Komutlar yerel saati kullanır. Saatin geri alındığı günlerde aynı yerel saat iki kez geçebilir. Böyle bir anı belirtmek için `2026-10-25T02:30:00+02:00` gibi UTC ofsetli bir zaman girin.
+`peaks` ranks intervals by average CPU usage. You can pass the end time from the output to the `at` command, including fractional seconds. The interval excludes its start and includes its end. Commands use local time. On days when clocks move back, the same local time can occur twice. Specify such a time with a UTC offset, for example `2026-10-25T02:30:00+02:00`.
 
-| Ölçüm | Yorum |
+| Metric | Description |
 | --- | --- |
-| CPU | Tüm çekirdeklerin kapasitesi %100'dür. Toplam CPU %70, uygulama katkısı 42 pp ise makinenin 42 yüzde puanını o uygulama kullanmıştır. |
-| Unattributed CPU | Sistem ve ölçülebilen süreçlerin CPU sayaçları arasındaki farktır. Kesme süreleri ve kapanan süreçler bu farka dahildir. Süreç taraması ile sistem sayacının okunduğu anlar farklı olduğundan küçük negatif farklar oluşabilir. |
-| RAM | Sistem kullanımı `MemTotal − MemAvailable` değeridir. Süreçler için aralık sonundaki RSS gösterilir. Paylaşılan sayfalar toplam RSS'ye birden fazla kez girebilir. |
-| Ağ | Her arayüzün RX/TX bayt farkı gerçek ölçüm süresine bölünür. Fiziksel arayüz, VPN ve loopback ayrı satırlarda gösterilir. |
-| Disk | Donanıma bağlı bütün disklerin okuma ve yazma hızları B/s olarak gösterilir. Bölümler ve sanal katmanlar toplamın dışında tutulur. [Linux disk sayaçları](https://docs.kernel.org/admin-guide/iostats.html) |
-| Bellek baskısı | `Some` ölçüm aralığında en az bir görevin, `Full` tüm boşta olmayan görevlerin aynı anda bellek yüzünden beklediği sürenin yüzdesidir. [Linux PSI](https://docs.kernel.org/accounting/psi.html) |
+| CPU | The capacity of all cores is 100%. If total CPU is 70% and an application contributes 42 pp, that application used 42 percentage points of the machine's capacity. |
+| Unattributed CPU | The difference between system CPU counters and those of measurable processes. This includes interrupt time and processes that have exited. Small negative differences can occur because process scans and system counter readings happen at different times. |
+| RAM | System usage is `MemTotal − MemAvailable`. For processes, Heatlog shows RSS at the end of the interval. Shared pages can appear more than once in the total RSS. |
+| Network | The change in each interface's RX/TX bytes is divided by the actual sampling duration. Physical interfaces, VPNs, and loopback are shown on separate rows. |
+| Disk | Read and write rates for all hardware-attached disks are shown in B/s. Partitions and virtual layers are excluded from the total. [Linux disk statistics](https://docs.kernel.org/admin-guide/iostats.html) |
+| Memory pressure | `Some` is the percentage of the interval during which at least one task waited for memory. `Full` is the percentage during which all non-idle tasks waited for memory at the same time. [Linux PSI](https://docs.kernel.org/accounting/psi.html) |
 
-Uygulamalar çalıştırılabilir dosyanın aygıt ve inode numarasına göre gruplanır. Bu kimliğe erişilemeyen süreçler adlarıyla gruplanır ve `[name only]` etiketi alır. `--by process` aynı ölçümü PID düzeyinde açar. Komut satırı argümanları kaydedilmez.
+Applications are grouped by the device and inode numbers of their executable files. Processes whose executable identity cannot be read are grouped by name and marked `[name only]`. `--by process` expands the same measurements to the PID level. Command-line arguments are not recorded.
 
-Toplayıcı ilk okumada sayaç tabanını kurar. Yeniden başlatma, askı, atlanan ölçüm ve sayaç sıfırlanması kayıt boşluğu oluşturabilir. Eksik bir süreç veya arayüz ölçümü kısmi kapsama olarak gösterilir. İki tarama arasında başlayıp biten bir sürecin adı belirlenemez.
+The collector establishes counter baselines on its first read. A restart, suspend, skipped sample, or counter reset can leave a gap in the recorded history. A missing process or interface measurement is shown as partial coverage. A process that starts and exits between scans cannot be identified.
 
-## Terminal arayüzü
+## Terminal interface
 
-İlk ekranda CPU/RAM geçmişi, seçili aralığın uygulamaları ve arayüz hızları görünür. Sol/sağ oklarla aralık, Page Up/Page Down ile sayfa değiştirin. Yukarı/aşağı oklar ayrıntıları kaydırır. `p` uygulama ve süreç görünümleri arasında geçiş yapar, End son kayıtları yükler, `q` çıkar.
+The initial screen shows CPU/RAM history, applications in the selected interval, and interface rates. Use the left/right arrow keys to change the interval and Page Up/Page Down to change pages. The up/down arrow keys scroll through details. Press `p` to switch between application and process views, End to load the latest records, and `q` to quit.
 
-CPU ve RAM grafikleri, görünen aralığa göre ayrı ayrı ölçeklenir. Başlık seçili kaydın yüzdesini ve eksen sınırlarını gösterir. `a` ile otomatik ölçek ve sabit %0–100 ekseni arasında geçiş yapabilirsiniz. Kısa terminallerde grafikler tek satıra sığar.
+CPU and RAM charts are scaled independently to the visible range. Their headers show the selected reading and axis limits. Press `a` to switch between automatic scaling and a fixed 0–100% axis. On short terminals, charts fit on a single line.
 
-Uygulama ve süreç listeleri başlangıçta CPU kullanımına göre azalan sıradadır. `s` CPU, RAM ve ad arasında geçiş yapar. CPU ve RAM için ilk yön çoktan aza, ad için A'dan Z'ye doğrudur. `r` yönü tersine çevirir. Başlıktaki `Sort` alanı seçili ölçütü ve yönü gösterir.
+Application and process lists are initially sorted by CPU usage in descending order. Press `s` to cycle through CPU, RAM, and name. CPU and RAM sort from highest to lowest by default, and names sort from A to Z. Press `r` to reverse the order. The `Sort` field in the header shows the selected criterion and direction.
 
-- `g` ile bir saate gidin. `14:30` seçili kaydın yerel gününü kullanır. Başka bir gün için `2026-12-09 14:30`, açık bir saat dilimi için RFC 3339 biçimi kullanılabilir. Girilen saati kapsayan aralık yoksa en yakın kayıt açılır.
-- `/` ile seçili aralıkta uygulama adı arayın. Boş bir arama tüm uygulamaları listeler. `Enter` ile sonuçları açın, yukarı/aşağı oklarla seçin ve `Enter` ile sabitleyin. Sabitlenen uygulamanın CPU ve RAM geçmişi zaman çizelgesinde görünür. Grafiğin altında seçili kaydın değeri ve grafiğin ölçeği yer alır. `u` sabitlemeyi kaldırır.
-- `-` ile örnek görünümünden 10 dakika, 1 saat ve 24 saatlik görünümlere geçin. `+` ile yakınlaşın. Geniş görünümlerde her sütun zaman dilimindeki en yüksek ölçümleri gösterir. Sol/sağ okla bir sütuna geçtiğinizde ayrıntıda o sütunun en yüksek CPU kaydı seçilir.
+- Press `g` to go to a time. `14:30` uses the local date of the selected record. Specify another date with `2026-12-09 14:30`, or use RFC 3339 format to provide an explicit time zone. If no interval covers the entered time, the nearest record opens.
+- Press `/` to search application names in the selected interval. An empty search lists all applications. Press `Enter` to show the results, use the up/down arrow keys to select one, then press `Enter` to pin it. The pinned application's CPU and RAM history appears on the timeline, with the selected column highlighted in yellow. The selected reading and chart scale appear below the chart. Press `u` to unpin it.
+- Press `-` to move from the sample view to 10-minute, 1-hour, and 24-hour views. Press `+` to zoom in. In wider views, each column shows the peak measurements in its time slot. Moving to a column with the left/right arrow keys also selects that column's highest-CPU record in the details.
 
-## Saklama ve doğrulama
+## Retention and validation
 
-Her aralık bitiş zamanının UTC gününe ait SQLite dosyasına tek işlemde yazılır. Toplayıcı açılışta ve gün değişiminde bugün ile önceki altı UTC gününü korur. Her günün verisi kendi başına okunabilir. Süreç kimlikleri ve değişmeyen ölçümler tekrar kullanılır. Dolu disk nedeniyle tamamlanamayan işlem geri alınır ve toplayıcı sonraki aralıkta yazmayı yeniden dener.
+Each interval is written in a single transaction to the SQLite file for the UTC day of its end time. At startup and when the day changes, the collector retains today and the previous six UTC days. Each day's data can be read independently. Process identities and unchanged measurements are reused. If a write fails because the disk is full, the transaction is rolled back and the collector retries on the next interval.
 
-Ayrı bir dizinde denemek için toplayıcıya ve sorgu komutlarına aynı `HEATLOG_DATA_DIR` değerini verin. Dizin başına tek toplayıcı çalışabilir.
+To try Heatlog with a separate data directory, set the same `HEATLOG_DATA_DIR` value for the collector and query commands. Only one collector can run per directory.
 
 ```sh
 cargo test --locked
@@ -62,4 +62,4 @@ HEATLOG_BIN=target/release/heatlog python3 tests/acceptance.py
 python3 scripts/measure.py target/release/heatlog
 ```
 
-Son komut geçici bir dizinde 30 dakikalık ölçüm yapar. Tek çekirdeğe göre CPU maliyetini, tepe RSS'yi, süreç sayısını, tarama süresini, kaçırılan aralıkları ve yedi günlük disk tahminini bildirir. [Doğrulama ve ölçüm sonuçları](docs/validation.md)
+The last command runs a 30-minute measurement in a temporary directory. It reports CPU cost relative to one core, peak RSS, process count, scan duration, missed intervals, and estimated disk usage over seven days. [Validation and measurement results](docs/validation.md)

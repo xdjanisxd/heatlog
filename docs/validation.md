@@ -1,25 +1,25 @@
-# Doğrulama
+# Validation
 
-9 Aralık 2026 tarihli Linux masaüstü denemesinde, kontrollü bir Python sürecinin CPU kullanımı süreç kapatıldıktan ve toplayıcı yeniden başlatıldıktan sonra geçmişten okunabildi.
+In a Linux desktop test on December 9, 2026, CPU usage from a controlled Python process remained available in history after the process exited and the collector restarted.
 
-| Ölçüm | Kaydedilen değer |
+| Measurement | Recorded value |
 | --- | --- |
-| Yerel aralık bitişi | 2026-12-09 10:36:00.775186 |
-| Toplam CPU | %8,45 |
-| Yük sürecinin katkısı | 6,27 yüzde puanı |
-| Süreç | PID 440066, `hl-440066`, `/usr/bin/python3.13` |
-| Süreç RSS | 9,26 MiB |
-| Kapsam | Kısmi |
-| Yeniden başlatma boşluğu | 10:36:00.775186 – 10:36:05.988397 |
+| Local interval end | 2026-12-09 10:36:00.775186 |
+| Total CPU | 8.45% |
+| Load process contribution | 6.27 percentage points |
+| Process | PID 440066, `hl-440066`, `/usr/bin/python3.13` |
+| Process RSS | 9.26 MiB |
+| Coverage | Partial |
+| Restart gap | 10:36:00.775186 – 10:36:05.988397 |
 
-`peaks` aynı aralığı yeniden başlatmadan sonra listeledi. `at` uygulamayı, `at --by process` ise PID'yi ve katkısını gösterdi. Bu deneme masaüstü kullanıcısıyla, geçici bir geçmiş dizininde yapıldı.
+After the restart, `peaks` listed the same interval. `at` showed the application, while `at --by process` showed the PID and its contribution. This test used a desktop user and a temporary history directory.
 
-Rust testleri CPU ve ağ sayaçlarını, RAM birimlerini, PID yeniden kullanımını, çalıştırılabilir dosya kimliğini, kayıp aralıkları, günlük depolamayı ve UTC saklama sınırlarını kapsar. SQLite kapasite sınırıyla başarısız işlem ve ardından başarılı yazma sınandı. Son sürümde, açık kalan bir salt okunur WAL işlemi eski görünümü korurken toplayıcının yeni aralığı yazabildiği doğrulandı. TUI, 80×24 terminalde geçmiş SQLite kayıtlarıyla denendi.
+Rust tests cover CPU and network counters, RAM units, PID reuse, executable identity, missing intervals, daily storage, and UTC retention boundaries. A failed transaction at the SQLite capacity limit followed by a successful write was tested. In the latest version, the collector was confirmed to write a new interval while an open read-only WAL transaction retained its older view. The TUI was tested with historical SQLite records in an 80×24 terminal.
 
-Systemd birimi `systemd-analyze verify` ile kontrol edildi. Hedef makinede sistem kurulumu, okuyucu grubunun erişimi ve ilk oturumdan önce oluşan kayıtlar kullanıcı denemesine bırakıldı.
+The systemd unit was checked with `systemd-analyze verify`. System installation on the target machine, reader group access, and records collected before the first login were left for user testing.
 
-## Kaynak ölçümü
+## Resource measurement
 
-`scripts/measure.py` gerçek masaüstünde 30 dakika boyunca tek toplayıcı çalıştırır. CPU değeri sürecin kullanıcı ve çekirdek CPU sürelerinin toplamının geçen süreye oranıdır. RSS, Linux'un bildirdiği tepe değerdir. Disk tahmini, boş başlayan dizindeki SQLite dosyalarının ve yan dosyaların büyüklüğünden hesaplanır. Süreç ve iş yükü değiştikçe bu tahmin de değişir. Değerlendirme hedefleri 500'e kadar süreçte tek çekirdeğin %1'inden az CPU ve 25 MiB altında tepe RSS'dir.
+`scripts/measure.py` runs a single collector on a real desktop for 30 minutes. CPU usage is the sum of the process's user and kernel CPU time divided by elapsed time. RSS is the peak value reported by Linux. Disk usage is estimated from the SQLite database and sidecar file sizes in a directory that starts empty. The estimate varies with the processes and workload. The evaluation targets are less than 1% of one CPU core and peak RSS below 25 MiB with up to 500 processes.
 
-Başlatılan masaüstü ölçümünün çıktısı tamamlandığında `docs/desktop-measurement.json` dosyasına kaydedilir.
+The output of the started desktop measurement will be saved to `docs/desktop-measurement.json` when it completes.

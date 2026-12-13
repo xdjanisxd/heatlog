@@ -2,6 +2,7 @@ use crate::query::Point;
 use std::ops::Range;
 
 pub(super) const LABEL_WIDTH: usize = 7;
+pub(super) const SELECTED_COLOR: &str = "\x1b[38;5;220m";
 
 struct Scale {
     low: f64,
@@ -75,7 +76,7 @@ pub(super) fn percent_chart(
                 None => ' ',
             };
             if column == selected.0 && glyph != ' ' {
-                line.push_str("\x1b[38;5;220m");
+                line.push_str(SELECTED_COLOR);
                 line.push(glyph);
                 line.push_str(color);
             } else {

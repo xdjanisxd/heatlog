@@ -13,7 +13,7 @@ use crate::query::{Point, ReportOptions, SortField, SortOrder, detail_with_optio
 mod chart;
 mod input;
 
-use chart::{LABEL_WIDTH, bucket_ranges, percent_chart};
+use chart::{LABEL_WIDTH, SELECTED_COLOR, bucket_ranges, percent_chart};
 use input::{Input, Key};
 
 const STDIN: libc::c_int = libc::STDIN_FILENO;
@@ -756,6 +756,10 @@ impl Timeline {
 
     fn history_lines(&self, width: usize, height: usize, lines: &mut Vec<String>) {
         let ranges = self.ranges(width - LABEL_WIDTH);
+        let column = ranges
+            .iter()
+            .position(|range| range.contains(&self.selected))
+            .unwrap_or(0);
         if !self.points.is_empty() {
             let (from, through) = self.window.unwrap_or_else(|| {
                 let first = ranges.first().unwrap().start;
@@ -772,10 +776,6 @@ impl Timeline {
                     ""
                 },
             ));
-            let column = ranges
-                .iter()
-                .position(|range| range.contains(&self.selected))
-                .unwrap_or(0);
             let chosen = &self.points[self.selected];
             let rows = self.plot_rows(height);
             for (name, color, metric) in [
@@ -793,7 +793,7 @@ impl Timeline {
                         .reduce(f64::max)
                 });
                 if rows == 0 {
-                    lines.push(sparkline(&format!(" {name} "), color, values));
+                    lines.push(sparkline(&format!(" {name} "), color, values, None));
                 } else {
                     lines.extend(percent_chart(
                         name,
@@ -810,12 +810,18 @@ impl Timeline {
         if let Some(pin) = &self.pin {
             lines.push(format!(" Pinned: {}", clean_line(&pin.application.label)));
             if self.plot_pin(height) {
-                self.pin_lines(pin, &ranges, lines);
+                self.pin_lines(pin, &ranges, column, lines);
             }
         }
     }
 
-    fn pin_lines(&self, pin: &Pin, ranges: &[Range<usize>], lines: &mut Vec<String>) {
+    fn pin_lines(
+        &self,
+        pin: &Pin,
+        ranges: &[Range<usize>],
+        column: usize,
+        lines: &mut Vec<String>,
+    ) {
         let (cpu, ram): (Vec<_>, Vec<_>) = ranges
             .iter()
             .map(|range| {
@@ -849,12 +855,14 @@ impl Timeline {
             "\x1b[38;5;75m",
             cpu.into_iter()
                 .map(|value| value.map(|pct| pct * 100.0 / cpu_scale)),
+            Some(column),
         ));
         lines.push(sparkline(
             " P RAM ",
             "\x1b[38;5;114m",
             ram.into_iter()
                 .map(|value| value.map(|pct| pct * 100.0 / ram_scale)),
+            Some(column),
         ));
         let selected = self.points[self.selected].end_us;
         let selected = pin.slice(selected, selected).last();
@@ -898,15 +906,30 @@ fn clock(at_us: i64, pattern: &str) -> String {
         .unwrap_or_else(|| at_us.to_string())
 }
 
-fn sparkline(label: &str, color: &str, points: impl Iterator<Item = Option<f64>>) -> String {
+fn sparkline(
+    label: &str,
+    color: &str,
+    points: impl Iterator<Item = Option<f64>>,
+    selected_column: Option<usize>,
+) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let graph: String = points
-        .map(|point| match point {
+    let mut line = String::from(label);
+    line.push_str(color);
+    for (column, point) in points.enumerate() {
+        let glyph = match point {
             Some(percent) => BARS[(percent.clamp(0.0, 100.0) * 0.07).round() as usize],
             None => '·',
-        })
-        .collect();
-    format!("{label}{color}{graph}\x1b[0m")
+        };
+        if selected_column == Some(column) {
+            line.push_str(SELECTED_COLOR);
+            line.push(glyph);
+            line.push_str(color);
+        } else {
+            line.push(glyph);
+        }
+    }
+    line.push_str("\x1b[0m");
+    line
 }
 
 fn report_lines(report: &str, available: usize, scroll: Option<usize>) -> Vec<String> {
@@ -994,8 +1017,22 @@ mod tests {
     #[test]
     fn plots_preserve_gaps_and_percent_extremes() {
         assert_eq!(
-            sparkline("CPU ", "", [Some(0.0), None, Some(100.0)].into_iter()),
+            sparkline("CPU ", "", [Some(0.0), None, Some(100.0)].into_iter(), None),
             "CPU ▁·█\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn sparkline_highlights_the_selected_column_even_when_the_app_has_no_value() {
+        let points = [Some(0.0), None, Some(100.0)];
+        let color = "\x1b[38;5;75m";
+        assert_eq!(
+            sparkline(" P CPU ", color, points.into_iter(), Some(0)),
+            format!(" P CPU {color}{SELECTED_COLOR}▁{color}·█\x1b[0m")
+        );
+        assert_eq!(
+            sparkline(" P CPU ", color, points.into_iter(), Some(1)),
+            format!(" P CPU {color}▁{SELECTED_COLOR}·{color}█\x1b[0m")
         );
     }
 
