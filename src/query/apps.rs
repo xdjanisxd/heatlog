@@ -24,6 +24,7 @@ pub struct ApplicationPoint {
     pub end_us: i64,
     pub cpu: Option<f64>,
     pub ram: Option<f64>,
+    pub ram_bytes: Option<i64>,
 }
 
 fn app_identity(file_id: &str, name: &str) -> Identity {
@@ -196,12 +197,14 @@ pub fn application_history(
             if frame.reason.is_some() {
                 local_points.push(ApplicationPoint {
                     end_us: frame.end,
+                    ram_bytes: None,
                     cpu: None,
                     ram: None,
                 });
             } else if let (Some(epoch), Some(total)) = (frame.epoch, frame.total_ticks) {
                 local_points.push(ApplicationPoint {
                     end_us: frame.end,
+                    ram_bytes: None,
                     cpu: Some(0.0),
                     ram: frame
                         .ram_total
@@ -217,6 +220,7 @@ pub fn application_history(
             } else {
                 local_points.push(ApplicationPoint {
                     end_us: frame.end,
+                    ram_bytes: None,
                     cpu: None,
                     ram: None,
                 });
@@ -291,6 +295,7 @@ pub fn application_history(
                     } else {
                         Some(100.0 * ticks as f64 / usage.total_ticks as f64)
                     };
+                    point.ram_bytes = Some(rss);
                     point.ram = if usage.ram_total <= 0 {
                         None
                     } else {
@@ -361,12 +366,16 @@ mod tests {
         let points = application_history(&scratch.0, &app, 10, 40).unwrap();
         assert_eq!(points.len(), 4);
         assert_eq!(points[0].cpu, Some(10.0));
+        assert_eq!(points[0].ram_bytes, Some(100));
         assert_eq!(points[0].ram, Some(10.0));
         assert_eq!(points[1].cpu, Some(20.0));
+        assert_eq!(points[1].ram_bytes, Some(200));
         assert_eq!(points[1].ram, Some(20.0));
         assert_eq!(points[2].cpu, None);
+        assert_eq!(points[2].ram_bytes, None);
         assert_eq!(points[2].ram, None);
         assert_eq!(points[3].cpu, Some(0.0));
+        assert_eq!(points[3].ram_bytes, Some(0));
         assert_eq!(points[3].ram, Some(0.0));
     }
 

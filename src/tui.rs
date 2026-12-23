@@ -985,7 +985,16 @@ impl Timeline {
         let selected = self.points[self.selected].end_us;
         let selected = pin.slice(selected, selected).last();
         let current_cpu = format_value(selected.and_then(|point| point.cpu), "pp");
-        let current_ram = format_value(selected.and_then(|point| point.ram), "%");
+        let current_ram = match selected.and_then(|point| point.ram_bytes) {
+            Some(bytes) => {
+                let mb = bytes as f64 / 1_000_000.0;
+                match selected.and_then(|point| point.ram) {
+                    Some(percent) => format!("{mb:.2} MB ({percent:.2} %)"),
+                    None => format!("{mb:.2} MB"),
+                }
+            }
+            None => "—".into(),
+        };
         lines.push(format!(" P CPU {current_cpu} (scale {cpu_scale:.3} pp)   P RAM {current_ram} (scale {ram_scale:.3}%)"));
     }
 }

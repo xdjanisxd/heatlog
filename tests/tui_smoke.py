@@ -176,6 +176,12 @@ def run_report_view(bin_path: pathlib.Path, data: pathlib.Path, env: dict[str, s
                 missing_app.count("—") >= 2,
                 f"application disk rate should follow its name and render unavailable as —: {missing_app}")
 
+        screen.send(b"/app-zero\r")
+        pinned = screen.send(b"\r")
+        require("P RAM 1.05 MB (0.10 %)" in pinned,
+                f"pinned RAM should show RSS in MB and machine percentage: {pinned}")
+        screen.send(b"u")
+
         process_view = screen.send(b"p")
         require("Processes" in process_view, f"p did not open process view: {process_view}")
         process_heading = next((line for line in process_view.splitlines() if "CPU pp" in line), "")
