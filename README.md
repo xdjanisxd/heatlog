@@ -2,17 +2,101 @@
 
 Heatlog shows which applications contributed to a historical CPU peak on Linux. A single collector reads system, process, and network counters every five seconds. Queries and the terminal interface use the recorded history.
 
-## Installation
+## Install from source on Linux
 
-You need Rust/Cargo, a C compiler, `pkg-config`, and the SQLite development files. SQLite 3.35 or later is supported. On Debian, the development package is named `libsqlite3-dev`.
+### 1. Install the prerequisites
+
+| Requirement | What you need it for |
+| --- | --- |
+| Linux with `/proc` and `/sys` mounted | The collector reads kernel counters and hardware information. |
+| [Git](https://git-scm.com/install/linux), curl and CA certificates | Download the source and the Rust installer over HTTPS. |
+| C compiler, `pkg-config` and [SQLite](https://www.sqlite.org/download.html) 3.35+ development files | Build Heatlog and link it to the system SQLite library. |
+| [Rust and Cargo](https://rust-lang.org/tools/install/) 1.88+ | Compile the project. The code uses [Rust 2024 let chains](https://blog.rust-lang.org/2025/06/26/Rust-1.88.0/). |
+| Running systemd and sudo access | Install the system service and start collecting at boot. You can also [try Heatlog as a regular user](#try-heatlog-without-installing-the-service). |
+
+Choose the commands for your distribution. Use a release that provides SQLite 3.35 or newer, such as Debian 12+ or Ubuntu 22.04+.
+
+**Debian / Ubuntu**
 
 ```sh
-cargo build --release --locked
-sudo scripts/install.sh
-sudo usermod -aG heatlog-readers "$USER"
+sudo apt update
+sudo apt install git curl ca-certificates build-essential pkg-config libsqlite3-dev
 ```
 
-Group membership takes effect at your next login. The installer creates the `heatlog.service` unit, which starts at boot, and the `/var/lib/heatlog` data directory. Check service status with `systemctl status heatlog` and logs with `journalctl -u heatlog`. [Service account and access permissions](packaging/README.md)
+**Fedora**
+
+```sh
+sudo dnf install git curl ca-certificates gcc pkgconf-pkg-config sqlite-devel
+```
+
+### 2. Install Rust and Cargo
+
+Run the official rustup installer as your regular user and choose the default installation. If you already use rustup, run `rustup update stable` instead.
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+. "$HOME/.cargo/env"
+```
+
+Check the toolchain and SQLite versions before building.
+
+```sh
+rustc --version
+cargo --version
+pkg-config --modversion sqlite3
+```
+
+### 3. Download and build Heatlog
+
+Run these commands as your regular user. Cargo downloads the Rust dependencies listed in `Cargo.lock` on the first build.
+
+```sh
+git clone https://github.com/xdjanisxd/heatlog.git
+cd heatlog
+cargo build --release --locked
+./target/release/heatlog --help
+```
+
+### 4. Install the service
+
+From the repository root, run the installer and grant your login account read access to the history.
+
+```sh
+sudo scripts/install.sh
+sudo usermod -aG heatlog-readers "$USER"
+systemctl is-active heatlog.service
+```
+
+The installer copies Heatlog to `/usr/local/bin/heatlog`, creates the `heatlog` service account and `/var/lib/heatlog` data directory, and starts the collector now and at boot. The status command should print `active`. If startup fails, inspect the logs with `sudo journalctl -u heatlog.service -n 50`. [Service account and access permissions](packaging/README.md)
+
+### 5. Verify the first recording
+
+**Log out and back in** so your session picks up the new group. Run these commands as your regular user after the collector has been running for about 10 seconds.
+
+```sh
+id -nG
+heatlog peaks --limit 1
+heatlog tui
+```
+
+Look for `heatlog-readers` in the group list and a timestamped CPU interval in the query output. Press `q` to exit the terminal interface.
+
+### Try Heatlog without installing the service
+
+After building, run the collector from the repository root in one terminal. Your account’s permissions may limit which process details are available.
+
+```sh
+export HEATLOG_DATA_DIR="$(mktemp -d)"
+./target/release/heatlog collect
+```
+
+Wait about 10 seconds, then press Ctrl+C to stop collection. In the same terminal, query the temporary history.
+
+```sh
+./target/release/heatlog peaks --limit 1
+./target/release/heatlog tui
+unset HEATLOG_DATA_DIR
+```
 
 ## Inspect a historical CPU peak
 
