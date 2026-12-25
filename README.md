@@ -2,6 +2,77 @@
 
 Heatlog shows which applications contributed to a historical CPU peak on Linux. A single collector reads system, process, and network counters every five seconds. Queries and the terminal interface use the recorded history.
 
+## Install on Linux
+
+Release packages support x86_64 and ARM64 Linux with glibc 2.35+, systemd,
+and mounted `/proc` and `/sys`. They include SQLite. If there is no
+[release](https://github.com/xdjanisxd/heatlog/releases/latest) for your
+system yet, [build from source](#install-from-source-on-linux).
+
+### Quick install or upgrade
+
+Run as your regular user with curl, tar, sha256sum and sudo available.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xdjanisxd/heatlog/master/install.sh | sh
+```
+
+The [installer](install.sh) downloads the latest archive for your CPU, checks
+it against the release's `SHA256SUMS`, then uses sudo to install under
+`/usr/local/bin`, enable the collector and add you to `heatlog-readers`.
+The checksum detects damaged downloads. It relies on the same GitHub release
+as the archive. To inspect the files first, download the archive and
+`SHA256SUMS` into an empty directory, then run the following commands.
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS &&
+  tar -xzf "heatlog-linux-$(uname -m).tar.gz" &&
+  sudo scripts/install.sh ./heatlog
+```
+
+### Debian, Ubuntu and Fedora packages
+
+Download **one** matching package and `SHA256SUMS` from the same release
+into an empty directory. Use `amd64` (DEB) or `x86_64` (RPM) for Intel/AMD
+machines, and `arm64` (DEB) or `aarch64` (RPM) for ARM64.
+
+```sh
+# Debian / Ubuntu
+sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./heatlog_*.deb
+
+# Fedora
+sha256sum --ignore-missing -c SHA256SUMS && sudo dnf install ./heatlog-*.rpm
+```
+
+Packages install to `/usr/bin` and start the service. Grant your account
+access after package installation with `sudo usermod -aG heatlog-readers "$USER"`.
+
+### Check the installation
+
+Log out and back in for the group change to take effect. Allow about 10
+seconds for the first recording.
+
+```sh
+systemctl is-active heatlog.service
+heatlog peaks --limit 1
+heatlog tui
+```
+
+### Remove or switch installation methods
+
+Remove the current installation before switching between the script and a
+native package. All methods preserve history in `/var/lib/heatlog`, the service
+account and the readers group. Choose the command for your installation.
+
+```sh
+# Quick install or source install
+curl -fsSL https://raw.githubusercontent.com/xdjanisxd/heatlog/master/uninstall.sh | sudo sh
+# Debian / Ubuntu
+sudo apt remove heatlog
+# Fedora
+sudo dnf remove heatlog
+```
+
 ## Install from source on Linux
 
 ### 1. Install the prerequisites
@@ -63,7 +134,6 @@ From the repository root, run the installer and grant your login account read ac
 
 ```sh
 sudo scripts/install.sh
-sudo usermod -aG heatlog-readers "$USER"
 systemctl is-active heatlog.service
 ```
 

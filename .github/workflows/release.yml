@@ -1,0 +1,84 @@
+name: Linux release
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tag and runner
+        run: |
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm cpio
+      - run: cargo test --locked --features bundled-sqlite
+      - name: Build and test packages
+        run: |
+          scripts/release.sh "$VERSION"
+          tests/release.sh target/dist
+      - name: Exercise service lifecycle on disposable runner
+        run: |
+          sudo apt-get install -y ./target/dist/*.deb
+          systemctl is-active heatlog.service
+          sudo apt-get remove -y heatlog
+          sudo test -d /var/lib/heatlog
+          tar -xzf target/dist/*.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          sudo scripts/install.sh ./heatlog
+          sudo scripts/install.sh ./heatlog
+          systemctl is-active heatlog.service
+          sleep 12
+          sudo -u "$USER" ./heatlog peaks --limit 1
+          sudo ./uninstall.sh
+          sudo test -d /var/lib/heatlog
+          test ! -e /usr/local/bin/heatlog
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heatlog-${{ matrix.arch }}
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.deb
+            target/dist/*.rpm
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish verified tag with all six packages
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum *.tar.gz *.deb *.rpm > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 6
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz *.deb *.rpm SHA256SUMS

@@ -2,6 +2,7 @@
 set -eu
 
 BINARY=${1:-target/release/heatlog}
+LOGIN_USER=${2:-${SUDO_USER:-}}
 PREFIX=/usr/local
 LIBDIR=/var/lib/heatlog
 UNITDIR=/etc/systemd/system
@@ -17,6 +18,14 @@ if [ ! -f "$BINARY" ] || [ ! -x "$BINARY" ]; then
     echo "Build it first with: cargo build --release" >&2
     exit 1
 fi
+if [ -e /usr/bin/heatlog ]; then
+    echo "/usr/bin/heatlog already exists; refusing to shadow a system package or binary." >&2
+    exit 1
+fi
+if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
+    echo "systemctl is required to install the heatlog service" >&2
+    exit 1
+fi
 
 if ! getent group "$GROUP" >/dev/null; then
     groupadd --system "$GROUP"
@@ -30,21 +39,28 @@ install -d -o root -g root -m 0755 "$PREFIX/bin"
 install -o root -g root -m 0755 "$BINARY" "$PREFIX/bin/heatlog"
 install -d -o "$ACCOUNT" -g "$GROUP" -m 0750 "$LIBDIR"
 install -d -o root -g root -m 0755 "$UNITDIR"
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 install -o root -g root -m 0644 "$SCRIPT_DIR/../packaging/heatlog.service" \
     "$UNITDIR/heatlog.service"
 
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload
-    systemctl enable --now heatlog.service
+systemctl daemon-reload
+systemctl enable heatlog.service
+if systemctl is-active --quiet heatlog.service; then
+    systemctl restart heatlog.service
 else
-    echo "systemctl is required to enable the heatlog service" >&2
-    exit 1
+    systemctl start heatlog.service
+fi
+
+if [ -n "$LOGIN_USER" ] && [ "$LOGIN_USER" != root ] && getent passwd "$LOGIN_USER" >/dev/null; then
+    if ! id -nG "$LOGIN_USER" | tr ' ' '\n' | grep -Fx "$GROUP" >/dev/null; then
+        usermod -aG "$GROUP" "$LOGIN_USER"
+    fi
+    echo "Added $LOGIN_USER to $GROUP; a new login session is needed for access."
 fi
 
 cat <<EOF
 Heatlog is installed and enabled.
 Database files are in $LIBDIR and are readable by members of $GROUP.
-Add a user with: usermod -aG $GROUP USER
+To add another user: usermod -aG $GROUP USER
 Log out and back in after changing group membership.
 EOF

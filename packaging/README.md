@@ -25,15 +25,45 @@ some processes, so those disk measurements can be unavailable. The unit uses sys
 hardening, and grants writes only to `/var/lib/heatlog`.
 
 Inspect service status with `systemctl status heatlog` and logs with
-`journalctl -u heatlog`. Remove the service with `systemctl disable --now
-heatlog`; package removal is intentionally left to the administrator so the
-recorded history is not deleted implicitly.
+`journalctl -u heatlog`. The manual installer restarts a running collector.
+Use `sudo ./uninstall.sh` for manual installations or remove the native package
+through its package manager. Both methods leave existing recordings in place.
 
-After installing an updated binary over an active service, restart the
-collector with `sudo systemctl restart heatlog` to run the new version.
+## Native packages
 
-## Validation evidence
+Build both native package formats with
+`packaging/build-native.sh VERSION x86_64 /absolute/path/to/heatlog OUTDIR`
+or use `aarch64` for ARM64. The output names are
+`heatlog_VERSION_amd64.deb` / `heatlog-VERSION.x86_64.rpm` (or `arm64` /
+`aarch64`). Ubuntu 22.04 build runners need `dpkg-deb` and `rpmbuild`;
+`dpkg-deb` is supplied by `dpkg`, and `rpmbuild` by `rpm`/`rpm-build`.
+The resulting binaries need glibc 2.35 or newer. SQLite is bundled in the
+binary.
 
-`sh -n scripts/install.sh` passes. The unit passed `systemd-analyze verify`
-against a temporary root containing the built executable and the required
-systemd target units. The system install, boot-time collection and access as a member of the installed readers group are pending a test on the target machine. After a boot, use `journalctl -b -u heatlog` to see when the service started. A member of `heatlog-readers` can then query an interval between service startup and the first login with `heatlog at`.
+Packages install the executable in `/usr/bin`, with the service running as
+the same `heatlog` account and `heatlog-readers` group used by the manual
+installer. They preserve `/var/lib/heatlog` on removal and upgrades. Remove a
+manual install before installing a package because both use the
+`heatlog.service` unit and database.
+
+## Release process
+
+From a clean checkout on an Ubuntu 22.04 builder with Rust, dpkg, rpm, cpio
+and binutils installed, run the following for the current architecture.
+
+```sh
+scripts/release.sh 0.1.0
+tests/release.sh target/dist
+(cd target/dist && sha256sum -c SHA256SUMS)
+```
+
+Use the Linux release workflow's manual trigger for a dry run on both
+architectures. It tests package contents, checksum rejection and the DEB and
+manual service lifecycle on disposable runners. RPM installation still needs
+a Fedora host for full service validation.
+
+To publish, set the version in Cargo.toml, refresh Cargo.lock, and push a
+matching tag such as `v0.1.0` on the release commit. After both builds pass,
+the workflow attaches all six files and one combined SHA256SUMS to the GitHub
+release. Keep the installer on the master branch compatible with the latest
+published archive.
