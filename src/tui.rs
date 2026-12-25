@@ -14,7 +14,12 @@ use crate::query::{
 };
 
 mod chart;
+mod focus;
 mod input;
+mod panels;
+
+use focus::Focus;
+use panels::Panel;
 
 use chart::{LABEL_WIDTH, SELECTED_COLOR, bucket_ranges, percent_chart, rate_chart};
 use input::{Input, Key};
@@ -247,6 +252,7 @@ enum Prompt {
 }
 
 enum Overlay {
+    Panel(Panel, usize),
     Input(Prompt, String),
     Results {
         entries: Vec<Application>,
@@ -279,6 +285,8 @@ struct Timeline {
     automatic_axis: bool,
     by_process: bool,
     sort: SortOrder,
+    focus: Focus,
+    overview_sort: Option<SortOrder>,
     report: String,
     application_rows: Vec<DetailRow>,
     scroll: Option<usize>,
@@ -299,6 +307,8 @@ impl Timeline {
             zoom: Zoom::Samples,
             automatic_axis: true,
             by_process: false,
+            focus: Focus::Overview,
+            overview_sort: None,
             sort: SortOrder {
                 field: SortField::Cpu,
                 ascending: false,
@@ -484,16 +494,7 @@ impl Timeline {
                 .find(|range| !range.is_empty())
         };
         if let Some(range) = target {
-            // The detail for a zoomed column opens at its busiest CPU sample.
-            self.selected = range
-                .clone()
-                .max_by(|&left, &right| {
-                    self.points[left]
-                        .cpu
-                        .partial_cmp(&self.points[right].cpu)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .unwrap_or(range.start);
+            self.selected = self.focus.busiest(&self.points, range.clone());
             return true;
         }
         false
@@ -550,8 +551,36 @@ impl Timeline {
         Ok(())
     }
 
-    fn update_overlay(&mut self, dir: &Path, overlay: Overlay, key: Key) -> crate::Result<()> {
+    fn update_overlay(
+        &mut self,
+        dir: &Path,
+        overlay: Overlay,
+        key: Key,
+        height: usize,
+    ) -> crate::Result<()> {
         match overlay {
+            Overlay::Panel(panel, mut cursor) => {
+                let last = match panel {
+                    Panel::Help => panels::max_help_scroll(height),
+                    _ => self.application_rows.len().saturating_sub(1),
+                };
+                let next = match (panel, key) {
+                    (Panel::Detail, Key::Cancel) => Panel::Rows,
+                    (_, Key::Cancel) | (Panel::Help, Key::Help) => return Ok(()),
+                    (Panel::Rows, Key::Enter) => Panel::Detail,
+                    (Panel::Detail, _) => panel,
+                    (_, Key::DetailsUp) => {
+                        cursor = cursor.min(last).saturating_sub(1);
+                        panel
+                    }
+                    (_, Key::DetailsDown) => {
+                        cursor = (cursor + 1).min(last);
+                        panel
+                    }
+                    _ => panel,
+                };
+                self.overlay = Some(Overlay::Panel(next, cursor));
+            }
             _ if key == Key::Cancel => self.notice.clear(),
             Overlay::Input(prompt, input) if key == Key::Enter => {
                 self.submit(dir, prompt, input)?
@@ -596,7 +625,7 @@ impl Timeline {
 
     fn update(&mut self, dir: &Path, key: Key, height: usize) -> crate::Result<bool> {
         if let Some(overlay) = self.overlay.take() {
-            self.update_overlay(dir, overlay, key)?;
+            self.update_overlay(dir, overlay, key, height)?;
             return Ok(true);
         }
         self.notice.clear();
@@ -615,6 +644,58 @@ impl Timeline {
             self.live = false;
         }
         match key {
+            Key::Help => {
+                self.overlay = Some(Overlay::Panel(Panel::Help, 0));
+                return Ok(true);
+            }
+            Key::Enter => {
+                if self.application_rows.is_empty() {
+                    self.notice = "No rows in this interval".into();
+                } else {
+                    self.overlay = Some(Overlay::Panel(Panel::Rows, 0));
+                }
+                return Ok(true);
+            }
+            Key::Focus(index) => {
+                let focus = match index {
+                    1 => Focus::Cpu,
+                    2 => Focus::Ram,
+                    3 => Focus::Disk,
+                    4 => Focus::Network,
+                    _ => Focus::Overview,
+                };
+                if focus == self.focus {
+                    return Ok(false);
+                }
+                if self.focus == Focus::Overview {
+                    self.overview_sort = Some(self.sort);
+                }
+                self.focus = focus;
+                self.sort = match focus {
+                    Focus::Overview => self.overview_sort.take().unwrap_or(self.sort),
+                    Focus::Cpu | Focus::Ram => SortOrder {
+                        field: if focus == Focus::Cpu {
+                            SortField::Cpu
+                        } else {
+                            SortField::Ram
+                        },
+                        ascending: false,
+                    },
+                    _ => self.overview_sort.unwrap_or(self.sort),
+                };
+            }
+            Key::NextPeak | Key::PrevPeak => {
+                let forward = key == Key::NextPeak;
+                let Some(index) = self.focus.peak(&self.points, self.selected, forward) else {
+                    self.notice = format!(
+                        "No {} peak in this window",
+                        if forward { "next" } else { "previous" }
+                    );
+                    return Ok(true);
+                };
+                self.live = false;
+                self.selected = index;
+            }
             Key::Older | Key::Newer if self.select_column(key) => {}
             Key::Older | Key::PageOlder => {
                 if !self.older_page(dir)? {
@@ -681,7 +762,10 @@ impl Timeline {
             }
             Key::ReverseSort => self.sort.ascending = !self.sort.ascending,
             Key::DetailsUp => {
-                self.scroll = self.scroll.and_then(|row| row.checked_sub(1));
+                self.scroll = match self.report_offset() {
+                    Some(0) if self.focus == Focus::Network => Some(0),
+                    offset => offset.and_then(|row| row.checked_sub(1)),
+                };
                 return Ok(true);
             }
             Key::DetailsDown => {
@@ -690,7 +774,12 @@ impl Timeline {
                     .lines()
                     .count()
                     .saturating_sub(self.detail_capacity(height));
-                self.scroll = Some(self.scroll.map_or(0, |row| row + 1).min(last));
+                let current = self.report_offset();
+                self.scroll = Some(
+                    current
+                        .map_or(0, |row| row + 1)
+                        .min(last.max(current.unwrap_or(0))),
+                );
                 return Ok(true);
             }
             Key::Overview => {
@@ -701,6 +790,13 @@ impl Timeline {
         }
         self.refresh_detail(dir)?;
         Ok(true)
+    }
+
+    fn report_offset(&self) -> Option<usize> {
+        if self.focus == Focus::Network && self.scroll.is_none() {
+            return self.report.lines().position(|line| line == "Interfaces");
+        }
+        self.scroll
     }
 
     fn plot_pin(&self, height: usize) -> bool {
@@ -716,14 +812,11 @@ impl Timeline {
     }
 
     fn plot_rows(&self, height: usize) -> usize {
-        if height >= 32 {
-            4
-        } else if height >= 26 {
-            3
-        } else if height >= 18 {
-            2
-        } else {
-            1
+        match self.focus {
+            Focus::Overview if height < 18 => 0,
+            Focus::Overview => (height.saturating_sub(14) / 5).clamp(1, 5),
+            Focus::Cpu | Focus::Ram => (height / 3).clamp(2, 15),
+            Focus::Disk | Focus::Network => (height / 6).clamp(1, 8),
         }
     }
 
@@ -731,15 +824,31 @@ impl Timeline {
         if self.overlay.is_some() {
             return height.saturating_sub(4);
         }
+        let rows = self.plot_rows(height);
         let graph_rows = if self.points.is_empty() {
             0
         } else {
-            8 + 2 * self.plot_rows(height)
+            // Time range and selection marker surround the visible charts.
+            2 + match self.focus {
+                Focus::Overview if rows == 0 => 6,
+                Focus::Overview => 6 + 2 * rows,
+                Focus::Cpu | Focus::Ram => 1 + rows,
+                Focus::Network | Focus::Disk => 2 + 2 * rows,
+            }
         };
-        height.saturating_sub(4 + graph_rows + self.pin_rows(height))
+        height.saturating_sub(3 + graph_rows + self.pin_rows(height))
     }
 
     fn lines(&self, (width, height): (usize, usize)) -> Vec<String> {
+        if let Some(Overlay::Panel(panel, cursor)) = &self.overlay {
+            return panels::lines(
+                *panel,
+                &self.application_rows,
+                self.by_process,
+                *cursor,
+                (width, height),
+            );
+        }
         let mode = if self.by_process {
             "Processes"
         } else {
@@ -754,10 +863,21 @@ impl Timeline {
         };
         let direction = if self.sort.ascending { '↑' } else { '↓' };
         let zoom = self.zoom.label();
-        let live = if self.live { "LIVE" } else { "PAUSED" };
-        let mut lines = vec![format!(
-            "\x1b[1;36m Heatlog\x1b[0m  History · {mode} · Sort: {field} {direction} · Zoom: {zoom} · {live}"
-        )];
+        let live = if self.live {
+            "\x1b[1;32m● LIVE"
+        } else {
+            "\x1b[33mⅡ PAUSED"
+        };
+        let focus = self.focus.label();
+        let mut header = format!("\x1b[1;36m Heatlog\x1b[0m  {live}\x1b[0m  {focus}");
+        if width >= 70 {
+            header.push_str(&format!(
+                "  \x1b[2m│\x1b[0m  {mode}  {field}{direction}  ·  {zoom}"
+            ));
+        } else if width >= 48 {
+            header.push_str(&format!("  {field}{direction}  {zoom}"));
+        }
+        let mut lines = vec![header];
         if height < 9 || width <= LABEL_WIDTH {
             lines.push("Enlarge the terminal to view history. q quit".into());
             return lines;
@@ -766,10 +886,15 @@ impl Timeline {
         if self.overlay.is_none() {
             self.history_lines(width, height, &mut lines);
         }
-        lines.push(clean_line(&self.notice));
+        if self.notice.is_empty() {
+            lines.push(format!("\x1b[2m{}\x1b[0m", "─".repeat(width)));
+        } else {
+            lines.push(fit_display(&clean_line(&self.notice), width));
+        }
 
         let available = self.detail_capacity(height);
         let help = match &self.overlay {
+            Some(Overlay::Panel(..)) => unreachable!(),
             Some(Overlay::Input(prompt, input)) => {
                 let label = match prompt {
                     Prompt::Jump if width < 55 => "Go to time: ",
@@ -800,36 +925,36 @@ impl Timeline {
                 " ↑/↓ select   Enter pin   Esc cancel"
             }
             None => {
+                let scroll = self.report_offset();
                 lines.extend(report_lines(
                     &self.report,
                     &self.application_rows,
                     self.by_process,
                     available,
-                    self.scroll,
+                    scroll,
                     width,
                 ));
-                if width >= 70 {
-                    " Space live  g time  / find  u unpin  +/- zoom  p mode  s sort  r flip  q quit"
+                if width >= 79 {
+                    " 0–4 focus  n/N peak  Enter rows  / find  Space live  +/- zoom  ? help  q quit"
+                } else if width >= 51 {
+                    " 0–4 focus  n/N peak  Enter rows  ? help  q quit"
                 } else {
-                    " Space live  g time  / find  +/- zoom  u unpin  q quit"
+                    " ? help  q quit"
                 }
             }
         };
-        lines.resize(height - 2, String::new());
-        let navigation = if self.overlay.is_none() {
-            let axis = if self.plot_rows(height) == 0 || !self.automatic_axis {
-                "0–100%"
-            } else {
-                "auto"
-            };
-            format!(" ←/→ time  PgUp/Dn page  End latest  ↑/↓ detail  a axis ({axis})")
-        } else if let Some(point) = self.points.get(self.selected) {
-            format!(" Selected date: {}", clock(point.end_us, "%Y-%m-%d"))
-        } else {
-            String::new()
-        };
-        lines.push(format!("\x1b[2m{navigation}\x1b[0m"));
-        lines.push(format!("\x1b[2m{help}\x1b[0m"));
+        if self.overlay.is_some() {
+            lines.resize(height - 2, String::new());
+            lines.push(
+                self.points
+                    .get(self.selected)
+                    .map_or_else(String::new, |point| {
+                        format!(" Selected date: {}", clock(point.end_us, "%Y-%m-%d"))
+                    }),
+            );
+        }
+        lines.resize(height - 1, String::new());
+        lines.push(format!("\x1b[36m{help}\x1b[0m"));
         lines
     }
 
@@ -860,25 +985,39 @@ impl Timeline {
             } else {
                 ""
             };
-            lines.push(format!(
-                "       {} – {}{period} · Temp {temp}{}",
-                clock(from, "%b %d %H:%M:%S"),
-                clock(through, "%b %d %H:%M:%S"),
-                if interface.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {}", interface)
-                },
+            let pattern = if width < 62 {
+                "%H:%M:%S"
+            } else {
+                "%b %d %H:%M:%S"
+            };
+            lines.push(fit_display(
+                &format!(
+                    " {} – {}{period} · Temp {temp}{}",
+                    clock(from, pattern),
+                    clock(through, pattern),
+                    if interface.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", interface)
+                    },
+                ),
+                width,
             ));
             let rows = self.plot_rows(height);
-            for (name, color, metric) in [
+            for (group, name, color, metric) in [
                 (
+                    Focus::Cpu,
                     "CPU %",
                     "\x1b[38;5;75m",
                     (|point: &Point| point.cpu) as fn(&Point) -> Option<f64>,
                 ),
-                ("RAM %", "\x1b[38;5;114m", |point: &Point| point.ram),
+                (Focus::Ram, "RAM %", "\x1b[38;5;114m", |point: &Point| {
+                    point.ram
+                }),
             ] {
+                if self.focus != Focus::Overview && self.focus != group {
+                    continue;
+                }
                 let values = ranges.iter().map(|range| {
                     self.points[range.clone()]
                         .iter()
@@ -886,7 +1025,9 @@ impl Timeline {
                         .reduce(f64::max)
                 });
                 if rows == 0 {
-                    lines.push(sparkline(&format!(" {name} "), color, values, None));
+                    let graph = sparkline(&format!(" {name} "), color, values, Some(column), true);
+                    let reading = format_value(metric(chosen), "%");
+                    lines.push(format!("{graph} {reading:>11}"));
                 } else {
                     lines.extend(percent_chart(
                         name,
@@ -898,20 +1039,26 @@ impl Timeline {
                     ));
                 }
             }
-            for (name, color, metric) in [
+            for (group, name, color, metric) in [
                 (
+                    Focus::Network,
                     "RX",
                     "\x1b[38;5;39m",
                     (|p: &Point| p.net_rx_bytes_per_sec) as fn(&Point) -> Option<f64>,
                 ),
-                ("TX", "\x1b[38;5;45m", |p: &Point| p.net_tx_bytes_per_sec),
-                ("Read", "\x1b[38;5;135m", |p: &Point| {
+                (Focus::Network, "TX", "\x1b[38;5;45m", |p: &Point| {
+                    p.net_tx_bytes_per_sec
+                }),
+                (Focus::Disk, "Read", "\x1b[38;5;135m", |p: &Point| {
                     p.disk_read_bytes_per_sec
                 }),
-                ("Write", "\x1b[38;5;214m", |p: &Point| {
+                (Focus::Disk, "Write", "\x1b[38;5;214m", |p: &Point| {
                     p.disk_write_bytes_per_sec
                 }),
             ] {
+                if self.focus != Focus::Overview && self.focus != group {
+                    continue;
+                }
                 let values: Vec<_> = ranges
                     .iter()
                     .map(|range| {
@@ -921,9 +1068,24 @@ impl Timeline {
                             .reduce(f64::max)
                     })
                     .collect();
-                lines.push(rate_chart(name, color, &values, (column, metric(chosen))));
+                if self.focus == Focus::Overview {
+                    lines.push(rate_chart(name, color, &values, (column, metric(chosen))));
+                } else {
+                    lines.extend(chart::rate_plot(
+                        name,
+                        color,
+                        &values,
+                        (column, metric(chosen)),
+                        rows,
+                    ));
+                }
             }
-            lines.push(format!("       {}\x1b[1;36m▲\x1b[0m", " ".repeat(column)));
+            let marker = format!("       {}\x1b[1;36m▲\x1b[0m", " ".repeat(column));
+            let time = clock(chosen.end_us, "%H:%M:%S");
+            lines.push(format!(
+                "{marker}{time:>pad$}",
+                pad = width.saturating_sub(LABEL_WIDTH + column + 1)
+            ));
         }
         if let Some(pin) = &self.pin {
             lines.push(format!(" Pinned: {}", clean_line(&pin.application.label)));
@@ -974,6 +1136,7 @@ impl Timeline {
             cpu.into_iter()
                 .map(|value| value.map(|pct| pct * 100.0 / cpu_scale)),
             Some(column),
+            false,
         ));
         lines.push(sparkline(
             " P RAM ",
@@ -981,6 +1144,7 @@ impl Timeline {
             ram.into_iter()
                 .map(|value| value.map(|pct| pct * 100.0 / ram_scale)),
             Some(column),
+            false,
         ));
         let selected = self.points[self.selected].end_us;
         let selected = pin.slice(selected, selected).last();
@@ -1038,19 +1202,30 @@ fn sparkline(
     color: &str,
     points: impl Iterator<Item = Option<f64>>,
     selected_column: Option<usize>,
+    absolute_usage: bool,
 ) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let mut line = String::from(label);
     line.push_str(color);
+    let mut active = color;
     for (column, point) in points.enumerate() {
         let glyph = match point {
             Some(percent) => BARS[(percent.clamp(0.0, 100.0) * 0.07).round() as usize],
             None => '·',
         };
+        let base = if absolute_usage {
+            chart::usage_color(point, color)
+        } else {
+            color
+        };
+        if active != base {
+            line.push_str(base);
+            active = base;
+        }
         if selected_column == Some(column) {
             line.push_str(SELECTED_COLOR);
             line.push(glyph);
-            line.push_str(color);
+            line.push_str(base);
         } else {
             line.push(glyph);
         }
@@ -1077,7 +1252,12 @@ fn report_lines(
             .iter()
             .position(|line| line.starts_with("Unattributed CPU"))
             .map_or(lines.len(), |offset| apps + 1 + offset);
-        let app_table = app_table_lines(rows, by_process, width);
+        let visible = if scroll.is_none() {
+            rows.len().min(available)
+        } else {
+            rows.len()
+        };
+        let app_table = app_table_lines(&rows[..visible], by_process, width);
         table_heading = Some(apps);
         lines.splice(apps..app_end, app_table);
     }
@@ -1095,25 +1275,28 @@ fn report_lines(
             overview.push(interval.clone());
         }
         if let Some(summary) = lines.iter().find(|line| line.starts_with("CPU ")) {
-            overview.push(summary.clone());
+            overview.push(
+                summary
+                    .replace(" (interval average)", "")
+                    .replace(" (some counters or identities unavailable)", ""),
+            );
         }
         if available >= 8
             && let Some(psi) = lines.iter().find(|line| line.starts_with("Memory PSI"))
         {
             overview.push(psi.clone());
         }
-        overview.push(lines[interface].clone());
-        if let Some(row) = lines[interface + 1..apps]
-            .iter()
-            .find(|line| line.starts_with("  "))
+        if available >= 6
+            && let Some(row) = lines[interface + 1..apps]
+                .iter()
+                .find(|line| line.starts_with("  "))
         {
-            overview.push((*row).clone());
-        } else {
-            overview.push("  (no network interface)".to_owned());
+            overview.push(format!("Net  {}", row.trim_start()));
         }
         overview.extend(
             lines[apps..]
                 .iter()
+                .take(1 + rows.len())
                 .take(available.saturating_sub(overview.len()))
                 .cloned(),
         );
@@ -1533,7 +1716,13 @@ mod tests {
     #[test]
     fn plots_preserve_gaps_and_percent_extremes() {
         assert_eq!(
-            sparkline("CPU ", "", [Some(0.0), None, Some(100.0)].into_iter(), None),
+            sparkline(
+                "CPU ",
+                "",
+                [Some(0.0), None, Some(100.0)].into_iter(),
+                None,
+                false
+            ),
             "CPU ▁·█\x1b[0m"
         );
     }
@@ -1543,11 +1732,11 @@ mod tests {
         let points = [Some(0.0), None, Some(100.0)];
         let color = "\x1b[38;5;75m";
         assert_eq!(
-            sparkline(" P CPU ", color, points.into_iter(), Some(0)),
+            sparkline(" P CPU ", color, points.into_iter(), Some(0), false),
             format!(" P CPU {color}{SELECTED_COLOR}▁{color}·█\x1b[0m")
         );
         assert_eq!(
-            sparkline(" P CPU ", color, points.into_iter(), Some(1)),
+            sparkline(" P CPU ", color, points.into_iter(), Some(1), false),
             format!(" P CPU {color}▁{SELECTED_COLOR}·{color}█\x1b[0m")
         );
     }
@@ -1592,7 +1781,7 @@ mod tests {
     }
 
     #[test]
-    fn realistic_80_column_overview_keeps_summary_interface_and_two_apps() {
+    fn realistic_80_column_overview_keeps_summary_interface_and_three_apps() {
         let report = concat!(
             "Interval (2026-12-13 12:00:00, 2026-12-13 12:00:05] local\n",
             "CPU 75.00%  RAM 1024.0 / 8192.0 MiB  Coverage: sampled\n",
@@ -1621,7 +1810,7 @@ mod tests {
         assert!(!overview.contains("wlan0"));
         assert!(overview.contains("worker-one"));
         assert!(overview.contains("worker-two"));
-        assert!(!overview.contains("worker-three"));
+        assert!(overview.contains("worker-three"));
 
         let full = report_lines(report, &rows, false, 8, Some(0), 80).join("\n");
         assert!(full.starts_with("Interval (2026-12-13"));
@@ -1640,6 +1829,8 @@ mod tests {
             zoom: Zoom::Samples,
             automatic_axis: true,
             by_process: false,
+            focus: Focus::Overview,
+            overview_sort: None,
             sort: SortOrder {
                 field: SortField::Cpu,
                 ascending: false,

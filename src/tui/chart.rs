@@ -2,7 +2,7 @@ use crate::query::Point;
 use std::ops::Range;
 
 pub(super) const LABEL_WIDTH: usize = 7;
-pub(super) const SELECTED_COLOR: &str = "\x1b[38;5;220m";
+pub(super) const SELECTED_COLOR: &str = "\x1b[38;5;51m";
 
 struct Scale {
     low: f64,
@@ -46,6 +46,15 @@ impl Scale {
     }
 }
 
+pub(super) fn usage_color(value: Option<f64>, color: &str) -> &str {
+    match value {
+        Some(value) if value >= 90.0 => "\x1b[38;5;196m",
+        Some(value) if value >= 75.0 => "\x1b[38;5;220m",
+        Some(_) => color,
+        None => "\x1b[38;5;245m",
+    }
+}
+
 pub(super) fn percent_chart(
     name: &str,
     color: &str,
@@ -59,7 +68,7 @@ pub(super) fn percent_chart(
     let scale = Scale::new(points, automatic);
     let reading = selected
         .1
-        .map_or_else(|| "unknown".into(), |pct| format!("{pct:.2}%"));
+        .map_or_else(|| "—".into(), |pct| format!("{pct:.2}%"));
     let axis = format!(" · Axis {:.2}–{:.2}%", scale.low, scale.high);
     let mut result = vec![format!("{color} {name}\x1b[0m  Selected {reading}{axis}")];
     let levels: Vec<_> = points
@@ -68,25 +77,82 @@ pub(super) fn percent_chart(
         .collect();
     for row in (0..rows).rev() {
         let tick = scale.low + (scale.high - scale.low) * (row + 1) as f64 / rows as f64;
-        let mut line = format!("\x1b[2m{tick:>6.2}\x1b[0m {color}");
+        let mut line = format!("\x1b[2m{tick:>6.2}\x1b[0m ");
+        let mut active_color = "";
         for (column, level) in levels.iter().enumerate() {
             let glyph = match level {
                 Some(height) => BARS[height.saturating_sub(row * 8).min(8)],
                 None if row == 0 => '·',
                 None => ' ',
             };
-            if column == selected.0 && glyph != ' ' {
-                line.push_str(SELECTED_COLOR);
-                line.push(glyph);
-                line.push_str(color);
+            let value = points[column];
+            let cell_color = if column == selected.0 && glyph != ' ' {
+                SELECTED_COLOR
             } else {
-                line.push(glyph);
+                usage_color(value, color)
+            };
+            if active_color != cell_color {
+                line.push_str(cell_color);
+                active_color = cell_color;
             }
+            line.push(glyph);
         }
         line.push_str("\x1b[0m");
         result.push(line);
     }
     result
+}
+
+/// Render an expanded rate graph for a focused network or disk metric.
+pub(super) fn rate_plot(
+    name: &str,
+    color: &str,
+    points: &[Option<f64>],
+    selected: (usize, Option<f64>),
+    rows: usize,
+) -> Vec<String> {
+    debug_assert!(rows > 0);
+    const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let peak = points.iter().flatten().copied().reduce(f64::max);
+    let peak_label = peak.map_or_else(|| "—".into(), format_rate);
+    let peak = peak.unwrap_or(0.0);
+    let reading = selected.1.map_or_else(|| "—".into(), format_rate);
+    let mut output = vec![format!(
+        "{color} {name}\x1b[0m  Selected {reading} · Peak {peak_label}"
+    )];
+    for row in (0..rows).rev() {
+        let percent = (row + 1) * 100 / rows;
+        let mut line = format!("\x1b[2m{percent:>5}%\x1b[0m ");
+        let mut active_color = "";
+        for (column, value) in points.iter().enumerate() {
+            let glyph = value.map_or_else(
+                || if row == 0 { '·' } else { ' ' },
+                |rate| {
+                    let height = if peak <= 0.0 {
+                        1
+                    } else {
+                        ((rate / peak * (rows * 8) as f64).round() as usize).max(1)
+                    };
+                    BARS[height.saturating_sub(row * 8).min(8)]
+                },
+            );
+            let cell_color = if column == selected.0 && glyph != ' ' {
+                SELECTED_COLOR
+            } else if value.is_some() {
+                color
+            } else {
+                "\x1b[38;5;245m"
+            };
+            if active_color != cell_color {
+                line.push_str(cell_color);
+                active_color = cell_color;
+            }
+            line.push(glyph);
+        }
+        line.push_str("\x1b[0m");
+        output.push(line);
+    }
+    output
 }
 
 /// Render one rate series as a compact graph with its selected reading.
@@ -105,18 +171,24 @@ pub(super) fn rate_chart(
         .reduce(f64::max)
         .unwrap_or(0.0);
     let reading = selected.1.map_or_else(|| "—".into(), format_rate);
-    let mut line = format!("{name:<7}{color}");
+    let mut line = format!("{name:<7}");
+    let mut active_color = "";
     for (column, value) in points.iter().enumerate() {
         let glyph = value.map_or('·', |rate| {
             BARS[((rate / peak.max(1.0) * 7.0).round() as usize).min(7)]
         });
-        if column == selected.0 {
-            line.push_str(SELECTED_COLOR);
-            line.push(glyph);
-            line.push_str(color);
+        let cell_color = if column == selected.0 {
+            SELECTED_COLOR
+        } else if value.is_some() {
+            color
         } else {
-            line.push(glyph);
+            "\x1b[38;5;245m"
+        };
+        if active_color != cell_color {
+            line.push_str(cell_color);
+            active_color = cell_color;
         }
+        line.push(glyph);
     }
     line.push_str(&format!("\x1b[0m {reading:>11}"));
     line
@@ -179,7 +251,10 @@ pub(super) fn bucket_ranges(
 
 #[cfg(test)]
 mod tests {
-    use super::{SELECTED_COLOR, Scale, bucket_ranges, format_rate, percent_chart, rate_chart};
+    use super::usage_color;
+    use super::{
+        SELECTED_COLOR, Scale, bucket_ranges, format_rate, percent_chart, rate_chart, rate_plot,
+    };
     use crate::query::Point;
     use std::ops::Range;
 
@@ -225,10 +300,19 @@ mod tests {
         for color in ["\x1b[38;5;75m", "\x1b[38;5;114m"] {
             let points = [Some(12.5), Some(12.5), Some(100.0)];
             let lines = percent_chart("Usage %", color, &points, (1, points[1]), 2, false);
-            assert!(lines[1].ends_with(&format!("{color}  █\x1b[0m")));
-            assert!(lines[2].ends_with(&format!("{color}▂\x1b[38;5;220m▂{color}█\x1b[0m")));
+            assert!(lines[1].ends_with("\x1b[38;5;196m█\x1b[0m"));
+            assert!(lines[2].contains(&format!("{SELECTED_COLOR}▂")));
+            assert!(lines[2].ends_with("\x1b[38;5;196m█\x1b[0m"));
             assert!(lines.iter().all(|line| !line.contains("\x1b[7m")));
         }
+    }
+
+    #[test]
+    fn usage_colors_are_independent_of_axis_scale() {
+        assert_eq!(usage_color(Some(74.99), "base"), "base");
+        assert_eq!(usage_color(Some(75.), "base"), "\x1b[38;5;220m");
+        assert_eq!(usage_color(Some(90.), "base"), "\x1b[38;5;196m");
+        assert_ne!(usage_color(None, "base"), "base");
     }
 
     #[test]
@@ -278,9 +362,26 @@ mod tests {
         let points = vec![Some(1.0); 61];
         let graph = rate_chart("Write", color, &points, (60, Some(123.4 * 1024.0 * 1024.0)));
         assert!(graph.contains("123.4 MiB/s"));
-        assert!(graph.contains(&format!("{SELECTED_COLOR}█{color}")));
+        assert!(graph.contains(&format!("{SELECTED_COLOR}█\x1b[0m")));
         assert_eq!(visible_width(&graph), 80);
         assert_eq!(format_rate(0.0), "0 B/s");
+    }
+
+    #[test]
+    fn absent_rates_do_not_report_a_measured_zero_peak() {
+        let graph = rate_plot("TX", "", &[None], (0, None), 1);
+        assert!(graph[0].contains("Peak —"));
+    }
+
+    #[test]
+    fn expanded_rate_plot_highlights_selection_and_marks_missing_data() {
+        let color = "\x1b[38;5;39m";
+        let points = [Some(0.0), Some(1024.0), None, Some(4096.0)];
+        let graph = rate_plot("RX", color, &points, (1, points[1]), 3);
+        assert_eq!(graph.len(), 4);
+        assert!(graph[0].contains("Selected 1.0 KiB/s"));
+        assert!(graph.iter().any(|line| line.contains("\x1b[38;5;245m·")));
+        assert!(graph.iter().any(|line| line.contains(SELECTED_COLOR)));
     }
 
     fn visible_width(text: &str) -> usize {

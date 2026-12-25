@@ -60,6 +60,14 @@ class Screen:
         os.write(self.fd, key)
         return self.read_for(settle)
 
+    def resize(self, columns: int, rows: int) -> str:
+        self.raw.clear()
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        view = self.read_for(0.6)
+        require(FRAME in self.raw, f"no redraw after resize to {columns}×{rows}: {view}")
+        require(len(view.splitlines()) <= rows, f"view exceeds {rows} rows: {view}")
+        return view
+
 
 def frame_count(data: pathlib.Path) -> int:
     count = 0
@@ -94,11 +102,12 @@ def status(view: str) -> str:
 
 
 def create_report_history(data: pathlib.Path) -> None:
-    """Seed one controlled interval with measured zero and unavailable process I/O."""
+    """Seed a CPU peak and both measured zero and unavailable process I/O."""
     data.mkdir(parents=True, exist_ok=True)
-    now_us = time.time_ns() // 1_000
-    start_us = now_us - 5_000_000
-    day = datetime.fromtimestamp(now_us / 1_000_000, timezone.utc).strftime("%Y-%m-%d")
+    # Keep the three contiguous samples in one UTC partition even near midnight.
+    noon = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+    start_us = int(noon.timestamp()) * 1_000_000
+    day = noon.strftime("%Y-%m-%d")
     db_path = data / f"{day}.sqlite3"
     with sqlite3.connect(db_path) as db:
         db.executescript("""
@@ -126,10 +135,15 @@ def create_report_history(data: pathlib.Path) -> None:
                 frame INTEGER PRIMARY KEY, disk_read_bytes INTEGER, disk_write_bytes INTEGER,
                 memory_some_us INTEGER, memory_full_us INTEGER, cpu_temp_milli_c INTEGER
             ) WITHOUT ROWID;
-            INSERT INTO frames VALUES(1, 0, 0, NULL, 1, 5000000, 100, 100,
-                                     104857600, 1073741824, 1, 1000, 2);
         """)
-        db.execute("UPDATE frames SET start_us=?,end_us=? WHERE id=1", (start_us, now_us))
+        for frame, busy in enumerate((100, 900, 100), start=1):
+            end_us = start_us + 5_000_000
+            db.execute(
+                "INSERT INTO frames VALUES(?,?,?,NULL,1,5000000,1000,?,104857600,1073741824,1,1000,2)",
+                (frame, start_us, end_us, busy),
+            )
+            db.execute("INSERT INTO frame_metrics VALUES(?,0,0,0,0,NULL)", (frame,))
+            start_us = end_us
         db.executemany(
             "INSERT INTO processes VALUES(?,?,?,?,?,?,?)",
             [
@@ -144,7 +158,55 @@ def create_report_history(data: pathlib.Path) -> None:
                 (2, 40, 2097152, None, None),
             ],
         )
-        db.execute("INSERT INTO frame_metrics VALUES(1,0,0,0,0,NULL)")
+
+
+def check_navigation(screen: Screen) -> None:
+    help_view = screen.send(b"?")
+    require("Help" in help_view and "peak" in help_view.lower(), f"missing keyboard help: {help_view}")
+    compact = screen.resize(40, 12)
+    require("Help" in compact, f"help disappeared on resize: {compact}")
+    require(screen.send(b"j") != compact, "short help did not scroll")
+    overview = screen.send(b"\x1b", 0.5)
+    require("Heatlog" in overview, f"Esc did not dismiss help: {overview}")
+    for columns, rows in [(120, 30), (160, 45), (80, 24)]:
+        resized = screen.resize(columns, rows)
+        require("app-zero" in resized and "app-missing" in resized,
+                f"resize to {columns}×{rows} lost the table: {resized}")
+
+    for key, label in [(b"1", "CPU"), (b"2", "RAM"), (b"3", "Disk"),
+                       (b"4", "Network"), (b"0", "Overview")]:
+        view = screen.send(key)
+        require(label in view.splitlines()[0], f"{key} did not switch to {label}: {view}")
+        if key == b"2":
+            require(view.index("app-missing") < view.index("app-zero"),
+                    f"RAM focus did not put the largest application first: {view}")
+    require(view.index("app-zero") < view.index("app-missing"),
+            f"overview did not restore CPU ordering: {view}")
+
+    previous = screen.send(b"N")
+    require("90.00%" in previous, f"N missed the CPU peak: {previous}")
+    require("No previous peak" in screen.send(b"N"), "expected the start of peak history")
+    screen.send(b"h")
+    following = screen.send(b"n")
+    require("90.00%" in following, f"n missed the CPU peak: {following}")
+    require("No next peak" in screen.send(b"n"), "expected the end of peak history")
+    screen.send(b"l")
+
+    query = screen.send(b"/?01234nN")
+    require("Find" in query and "?01234nN" in query, f"shortcuts intercepted search text: {query}")
+    screen.send(b"\x1b", 0.5)
+
+    rows = screen.send(b"\r")
+    require("app-zero" in rows and "app-missing" in rows and "Enter" in rows,
+            f"Enter did not open application selection: {rows}")
+    details = screen.send(b"\x1b[B\r")
+    require("Selected application" in details and "/opt/app-missing" in details and "—" in details,
+            f"down arrow and Enter lost the selected application's identity or I/O: {details}")
+    rows = screen.send(b"\x1b", 0.5)
+    require("app-zero" in rows and "app-missing" in rows, f"Esc did not return to rows: {rows}")
+    overview = screen.send(b"\x1b", 0.5)
+    require("Overview" in overview.splitlines()[0] and "RX" in overview,
+            f"second Esc did not restore the overview: {overview}")
 
 
 def run_report_view(bin_path: pathlib.Path, data: pathlib.Path, env: dict[str, str]) -> None:
@@ -176,6 +238,7 @@ def run_report_view(bin_path: pathlib.Path, data: pathlib.Path, env: dict[str, s
                 missing_app.count("—") >= 2,
                 f"application disk rate should follow its name and render unavailable as —: {missing_app}")
 
+        check_navigation(screen)
         screen.send(b"/app-zero\r")
         pinned = screen.send(b"\r")
         require("P RAM 1.05 MB (0.10 %)" in pinned,
@@ -197,6 +260,11 @@ def run_report_view(bin_path: pathlib.Path, data: pathlib.Path, env: dict[str, s
         require(missing_process.index("PID 102") < missing_process.index("—") and
                 missing_process.count("—") >= 2,
                 f"process disk rate should follow its name and render unavailable as —: {missing_process}")
+        details = screen.send(b"\rjk\r")
+        require("Selected process" in details and "PID 101" in details and "0 B/s" in details,
+                f"process detail did not show its PID and measured zero: {details}")
+        screen.send(b"\x1b", 0.5)
+        screen.send(b"\x1b", 0.5)
         screen.send(b"q")
         try:
             tui.wait(timeout=3)

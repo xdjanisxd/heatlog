@@ -194,15 +194,28 @@ The collector establishes counter baselines on its first read. A restart, suspen
 
 ## Terminal interface
 
-The TUI opens paused on the newest record available when it starts. New samples do not move the selected interval until you press Space to jump to the newest record and follow new samples live. Press Space again to pause; changing time with the arrow keys or page keys also pauses. The header shows the current mode. The initial screen shows CPU/RAM history, network RX/TX rates, disk read/write rates, and the selected temperature (or `—` if no sensor is available), alongside applications in the selected interval. The compact network and disk charts fit on one row each. Network charts use the busiest non-loopback interface for each reading; its name appears beside the timestamp and may change between readings. Use the left/right arrow keys to change the interval and Page Up/Page Down to change pages. The up/down arrow keys scroll through details. Press `p` to switch between application and process views, End to load the latest records, and `q` to quit.
+Heatlog starts **PAUSED** at the newest recorded interval. Press Space to jump to the latest sample and follow new records in **LIVE** mode. Space pauses again. Time navigation pauses live updates. Press `?` for scrollable help and `q` to quit.
 
-CPU and RAM charts are scaled independently to the visible range. Their headers show the selected reading and axis limits. Press `a` to switch between automatic scaling and a fixed 0–100% axis. On short terminals, charts fit on a single line.
+| Key | Action |
+| --- | --- |
+| `0` | Return to the overview and restore its sort order. |
+| `1` / `2` | Expand CPU or RAM history and sort by that measurement, highest first. |
+| `3` / `4` | Expand disk read/write or network RX/TX. Network view starts at the interface list. |
+| `n` / `N` | Jump to the next or previous local peak in the loaded window. |
+| Left / Right, `h` / `l` | Move between samples or zoomed columns. Page Up/Down changes pages. Home selects the first loaded sample and End loads the latest records. |
+| Up / Down, `k` / `j` | Scroll the interval report. Press `o` to return to the default report layout. |
+| `p` | Switch between applications and individual processes. |
+| `s` / `r` | Cycle through CPU, RAM, disk read, disk write and name, or reverse the order. |
+| Enter | Open the row selector. Move with Up/Down or `k`/`j`, then press Enter for details. Esc goes back one level. |
+| `?` | Open or close help. Esc also closes it. Live updates wait while a panel is open. |
 
-Application and process lists are initially sorted by CPU usage in descending order. Press `s` to cycle through CPU, RAM, disk read, disk write, and name. Numeric fields sort from highest to lowest by default, and names sort from A to Z. Press `r` to reverse the order. The `Sort` field in the header shows the selected criterion and direction. A disk rate shown as `—` is unavailable; `0 B/s` means the counter was read and reported no I/O. Per-process disk I/O depends on readable `/proc/<pid>/io` counters; the service account may not be allowed to read every process, so some rows can show unavailable disk measurements.
+CPU and RAM charts use independent visible ranges. Press `a` to switch between automatic scaling and 0–100%. The bars turn yellow at 75% and red at 90% based on the actual reading. Cyan and a triangle mark the selection. Short terminals use compact graphs. Disk and network plots scale each direction to its visible maximum. Network graphs use the busiest non-loopback interface per reading, which can change over time. The temperature and measurements without data show `—`, gaps in charts show dots, and `0 B/s` is a measured zero. An asterisk marks partial counters. Per-process disk I/O depends on access to `/proc/<pid>/io`.
+
+Peak navigation uses CPU in the overview, RAM in RAM view, and the sum of both directions in disk or network view. It looks for a rise followed by a fall in the raw samples. A flat peak selects its first sample. Missing measurements and window boundaries cannot establish a peak. Use Page Up/Down to search another window.
 
 - Press `g` to go to a time. `14:30` uses the local date of the selected record. Specify another date with `2026-12-09 14:30`, or use RFC 3339 format to provide an explicit time zone. If no interval covers the entered time, the nearest record opens.
-- Press `/` to search application names in the selected interval. An empty search lists all applications. Press `Enter` to show the results, use the up/down arrow keys to select one, then press `Enter` to pin it. The pinned application's CPU and RAM history appears on the timeline, with the selected column highlighted in yellow. The selected reading and chart scale appear below the chart. Pinned RAM shows the sum of process RSS in MB (1,000,000 bytes) and its percentage of system RAM. Press `u` to unpin it.
-- Press `-` to move from the sample view to 10-minute, 1-hour, and 24-hour views. Press `+` to zoom in. In wider views, each column shows the peak measurements in its time slot. Moving to a column with the left/right arrow keys also selects that column's highest-CPU record in the details.
+- Press `/` to search application names in the selected interval. An empty search lists all applications. Press `Enter` to show the results, use the up/down arrow keys to select one, then press `Enter` to pin it. The pinned application's CPU and RAM history appears on the timeline, with the selected column highlighted in cyan. The selected reading and chart scale appear below the chart. Pinned RAM shows the sum of process RSS in MB (1,000,000 bytes) and its percentage of system RAM. Press `u` to unpin it.
+- Press `-` to move from the sample view to 10-minute, 1-hour, and 24-hour views. Press `+` to zoom in. In wider views, each column shows the peak measurements in its time slot. Moving to a column with the left/right arrow keys also selects the record with the highest value of the active peak metric in that column.
 
 ## Retention and validation
 
@@ -217,6 +230,6 @@ HEATLOG_BIN=target/debug/heatlog python3 tests/tui_smoke.py
 python3 scripts/measure.py target/release/heatlog
 ```
 
-The TUI smoke check starts a real collector and the TUI in a private temporary data directory through a pseudo-terminal. It needs about 20 seconds and does not read or modify installed history.
+The TUI smoke check starts a real collector and the TUI in a private temporary data directory through a pseudo-terminal. It needs about 40 seconds and does not read or modify installed history.
 
 The last command runs a 30-minute measurement in a temporary directory. It reports CPU cost relative to one core, peak RSS, process count, scan duration, missed intervals, and estimated disk usage over seven days. [Validation and measurement results](docs/validation.md)

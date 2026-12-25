@@ -20,6 +20,10 @@ pub(super) enum Key {
     ZoomIn,
     ZoomOut,
     Axis,
+    Help,
+    Focus(u8),
+    NextPeak,
+    PrevPeak,
     Enter,
     Cancel,
     Backspace,
@@ -95,6 +99,10 @@ impl Input {
             b'+' | b'=' => Some(Key::ZoomIn),
             b'-' => Some(Key::ZoomOut),
             b'a' => Some(Key::Axis),
+            b'?' => Some(Key::Help),
+            b'0'..=b'4' => Some(Key::Focus(byte - b'0')),
+            b'n' => Some(Key::NextPeak),
+            b'N' => Some(Key::PrevPeak),
             b' ' => Some(Key::Live),
             _ => None,
         }
@@ -198,5 +206,17 @@ mod tests {
         let mut input = Input::default();
         assert_eq!(input.decode(b' ', false), Some(Key::Live));
         assert_eq!(input.decode(b' ', true), Some(Key::Text(' ')));
+    }
+
+    #[test]
+    fn decodes_panel_navigation_keys_and_keeps_them_as_prompt_text() {
+        let mut input = Input::default();
+        assert_eq!(input.decode(b'?', false), Some(Key::Help));
+        assert_eq!(input.decode(b'0', false), Some(Key::Focus(0)));
+        assert_eq!(input.decode(b'4', false), Some(Key::Focus(4)));
+        assert_eq!(input.decode(b'n', false), Some(Key::NextPeak));
+        assert_eq!(input.decode(b'N', false), Some(Key::PrevPeak));
+        assert_eq!(input.decode(b'?', true), Some(Key::Text('?')));
+        assert_eq!(input.decode(b'1', true), Some(Key::Text('1')));
     }
 }
